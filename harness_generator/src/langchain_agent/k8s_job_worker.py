@@ -116,6 +116,14 @@ def _merge_opencode_mcp_servers(companion_url: str) -> None:
         "url": url,
         "enabled": True,
     }
+    # Inject Android Jazzer MCP if configured
+    android_url = (os.environ.get("SHERPA_ANDROID_JAZZER_MCP_URL") or "").strip()
+    if android_url:
+        payload["android_jazzer"] = {
+            "type": "remote",
+            "url": android_url,
+            "enabled": True,
+        }
     os.environ["SHERPA_OPENCODE_MCP_SERVERS_JSON"] = json.dumps(payload, ensure_ascii=False)
     os.environ["SHERPA_OPENCODE_MCP_URL"] = url
 

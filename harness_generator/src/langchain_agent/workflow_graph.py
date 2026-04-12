@@ -245,6 +245,14 @@ class FuzzWorkflowState(TypedDict, total=False):
     constraint_memory_count: int
     constraint_memory_path: str
     error: dict[str, Any]
+    # Android-specific fields
+    target_runtime: str  # "docker" (default) or "android"
+    android_device_serial: str
+    android_jazzer_binary_path: str
+    android_jazzer_apk_path: str
+    android_target_jar_path: str
+    android_fuzz_output: str
+    android_init_options: str
 
 
 class FuzzWorkflowRuntimeState(FuzzWorkflowState, total=False):
@@ -10766,6 +10774,9 @@ def _route_after_synthesize_state(state: FuzzWorkflowRuntimeState) -> str:
     err = dict(state.get("error") or {})
     if bool(state.get("failed")) or bool(err.get("terminal")) or str(state.get("last_error") or err.get("message") or "").strip():
         return "stop"
+    # Route to Android workflow if target_runtime is android
+    if str(state.get("target_runtime") or "").strip().lower() == "android":
+        return "android_build"
     return "build"
 
 
@@ -10924,6 +10935,9 @@ def _route_after_init_state(state: FuzzWorkflowRuntimeState) -> str:
         "re-run",
         "repro_crash",
         "crash-analysis",
+        "android_build",
+        "android_run",
+        "android_crash_triage",
     }
     if raw == "repro_crash":
         raw = "re-build"
@@ -10941,6 +10955,276 @@ def _apply_stage_stop_guard(state: FuzzWorkflowRuntimeState, step_name: str, nex
     if _should_stage_stop(state, step_name):
         return "stop"
     return next_step
+
+
+# ===================== Android Fuzz Workflow Nodes =====================
+
+
+def _node_android_build(state: FuzzWorkflowRuntimeState) -> FuzzWorkflowRuntimeState:
+    """Build Android fuzz target using OpenCode with android_build skill.
+
+    This node calls OpenCode with the android_build skill, which in turn
+    calls Android_jazzer_mcp MCP tools to compile the harness and dex-ify it.
+    """
+    gen = state.get("generator")
+    if gen is None:
+        raise RuntimeError("workflow not initialized: missing generator")
+    state, stop_now = _enter_step(state, "android_build")
+    if stop_now:
+        return state
+    t0 = time.perf_counter()
+    _wf_log(cast(dict[str, Any], state), "-> android_build")
+
+    try:
+        repo_root = Path(gen.repo_root)
+        fuzz_dir = repo_root / "fuzz"
+        output_dir = fuzz_dir / "output" / "android"
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Read android_build.json for build configuration
+        build_config_path = fuzz_dir / "android_build.json"
+        target_class = ""
+        if build_config_path.exists():
+            import json
+            with open(build_config_path) as f:
+                build_config = json.load(f)
+            target_classes = build_config.get("target_classes", [])
+            if target_classes:
+                target_class = target_classes[0]
+
+        # Invoke OpenCode with android_build skill
+        hint = (
+            f"Build the Android fuzz target.\n"
+            f"Target class: {target_class}\n"
+            f"Source directory: {fuzz_dir}\n"
+            f"Output directory: {output_dir}\n"
+            f"Use MCP tools android_jazzer_build and android_target_compile."
+        )
+
+        prompt = _render_opencode_prompt("android_build_with_hint", hint=hint)
+        gen.patcher.run_codex_command(
+            instructions=prompt,
+            stage_skill="android_build",
+            max_attempts=2,
+            timeout=600,
+        )
+
+        # Check for output
+        target_jar = output_dir / "fuzz_target.jar"
+        if not target_jar.exists():
+            raise RuntimeError(f"android_build did not produce fuzz_target.jar at {target_jar}")
+
+        elapsed = time.perf_counter() - t0
+        _wf_log(cast(dict[str, Any], state), f"<- android_build OK ({elapsed:.1f}s)")
+
+        out = {
+            **state,
+            "last_step": "android_build",
+            "android_target_jar_path": str(target_jar),
+            "message": "android_build succeeded",
+        }
+        out = _clear_error_markers_on_success(out)
+        return out
+
+    except Exception as e:
+        _wf_log(cast(dict[str, Any], state), f"<- android_build ERROR: {e}")
+        out = {
+            **state,
+            "last_step": "android_build",
+            "last_error": str(e),
+            "message": "android_build failed",
+            "restart_to_plan": True,
+            "restart_to_plan_reason": "android_build_failure",
+            "restart_to_plan_stage": "android_build",
+        }
+        return out
+
+
+def _node_android_run(state: FuzzWorkflowRuntimeState) -> FuzzWorkflowRuntimeState:
+    """Deploy and run Android fuzz using OpenCode with android_run skill.
+
+    This node calls OpenCode with the android_run skill, which uses
+    Android_jazzer_mcp MCP tools to deploy to device, run fuzz, and
+    collect results.
+    """
+    gen = state.get("generator")
+    if gen is None:
+        raise RuntimeError("workflow not initialized: missing generator")
+    state, stop_now = _enter_step(state, "android_run")
+    if stop_now:
+        return state
+    t0 = time.perf_counter()
+    _wf_log(cast(dict[str, Any], state), "-> android_run")
+
+    try:
+        repo_root = Path(gen.repo_root)
+        fuzz_dir = repo_root / "fuzz"
+        output_dir = fuzz_dir / "output" / "android"
+        crashes_dir = output_dir / "crashes"
+        crashes_dir.mkdir(parents=True, exist_ok=True)
+
+        # Read targets for target_class
+        target_class = ""
+        targets_path = fuzz_dir / "targets.json"
+        if targets_path.exists():
+            import json
+            with open(targets_path) as f:
+                targets = json.load(f)
+            if isinstance(targets, list) and targets:
+                target_class = targets[0].get("name", "")
+
+        target_jar = state.get("android_target_jar_path") or str(output_dir / "fuzz_target.jar")
+
+        # Invoke OpenCode with android_run skill
+        hint = (
+            f"Deploy and run Android fuzz on device.\n"
+            f"Target class: {target_class}\n"
+            f"Target JAR: {target_jar}\n"
+            f"Output directory: {output_dir}\n"
+            f"Crashes directory: {crashes_dir}\n"
+            f"Use MCP tools: android_list_devices, android_device_health, "
+            f"android_deploy, android_fuzz_run, android_pull_crashes."
+        )
+
+        prompt = _render_opencode_prompt("android_run_with_hint", hint=hint)
+        gen.patcher.run_codex_command(
+            instructions=prompt,
+            stage_skill="android_run",
+            max_attempts=1,
+            timeout=1800,
+        )
+
+        # Check for run result
+        run_result_path = output_dir / "run_result.json"
+        crash_found = False
+        run_output = ""
+
+        if run_result_path.exists():
+            import json
+            with open(run_result_path) as f:
+                run_result = json.load(f)
+            crash_found = run_result.get("crashes_detected", False)
+            run_output = run_result.get("output", "")
+
+        elapsed = time.perf_counter() - t0
+        _wf_log(
+            cast(dict[str, Any], state),
+            f"<- android_run OK ({elapsed:.1f}s) crashes={crash_found}",
+        )
+
+        out = {
+            **state,
+            "last_step": "android_run",
+            "crash_found": crash_found,
+            "android_fuzz_output": run_output,
+            "message": f"android_run completed (crashes={crash_found})",
+        }
+        out = _clear_error_markers_on_success(out)
+        _emit_fuzz_metrics(cast(dict[str, Any], out))
+        return out
+
+    except Exception as e:
+        _wf_log(cast(dict[str, Any], state), f"<- android_run ERROR: {e}")
+        out = {
+            **state,
+            "last_step": "android_run",
+            "last_error": str(e),
+            "message": "android_run failed",
+        }
+        return out
+
+
+def _node_android_crash_triage(state: FuzzWorkflowRuntimeState) -> FuzzWorkflowRuntimeState:
+    """Triage Android crashes using OpenCode with android_crash_triage skill."""
+    gen = state.get("generator")
+    if gen is None:
+        raise RuntimeError("workflow not initialized: missing generator")
+    state, stop_now = _enter_step(state, "android_crash_triage")
+    if stop_now:
+        return state
+    t0 = time.perf_counter()
+    _wf_log(cast(dict[str, Any], state), "-> android_crash_triage")
+
+    try:
+        repo_root = Path(gen.repo_root)
+        fuzz_dir = repo_root / "fuzz"
+        output_dir = fuzz_dir / "output" / "android"
+        crashes_dir = output_dir / "crashes"
+
+        # Invoke OpenCode with android_crash_triage skill
+        hint = (
+            f"Triage Android fuzz crashes.\n"
+            f"Crashes directory: {crashes_dir}\n"
+            f"Output directory: {output_dir}\n"
+            f"Classify each crash as: harness_bug, upstream_bug, or inconclusive."
+        )
+
+        prompt = _render_opencode_prompt("android_crash_triage_with_hint", hint=hint)
+        gen.patcher.run_codex_command(
+            instructions=prompt,
+            stage_skill="android_crash_triage",
+            max_attempts=1,
+            timeout=600,
+        )
+
+        elapsed = time.perf_counter() - t0
+        _wf_log(cast(dict[str, Any], state), f"<- android_crash_triage OK ({elapsed:.1f}s)")
+
+        out = {
+            **state,
+            "last_step": "android_crash_triage",
+            "message": "android_crash_triage completed",
+        }
+        out = _clear_error_markers_on_success(out)
+        return out
+
+    except Exception as e:
+        _wf_log(cast(dict[str, Any], state), f"<- android_crash_triage ERROR: {e}")
+        out = {
+            **state,
+            "last_step": "android_crash_triage",
+            "last_error": str(e),
+            "message": "android_crash_triage failed",
+        }
+        return out
+
+
+# ===================== Android Routing Functions =====================
+
+
+def _route_after_android_build_state(state: FuzzWorkflowRuntimeState) -> str:
+    """Route after android_build: on success go to android_run, on failure stop or retry."""
+    state = cast(FuzzWorkflowRuntimeState, _normalize_error_state(cast(dict[str, Any], state)))
+    if bool(state.get("restart_to_plan")):
+        return "plan"
+    err = dict(state.get("error") or {})
+    if _has_error_payload(err):
+        return "plan"
+    return "android_run"
+
+
+def _route_after_android_run_state(state: FuzzWorkflowRuntimeState) -> str:
+    """Route after android_run: crashes go to triage, otherwise stop."""
+    state = cast(FuzzWorkflowRuntimeState, _normalize_error_state(cast(dict[str, Any], state)))
+    if bool(state.get("restart_to_plan")):
+        return "plan"
+    if bool(state.get("crash_found")):
+        return "android_crash_triage"
+    err = dict(state.get("error") or {})
+    if _has_error_payload(err):
+        return "stop"
+    return "stop"
+
+
+def _route_after_android_crash_triage_state(state: FuzzWorkflowRuntimeState) -> str:
+    """Route after android_crash_triage: harness bugs loop back, upstream bugs stop."""
+    state = cast(FuzzWorkflowRuntimeState, _normalize_error_state(cast(dict[str, Any], state)))
+    if bool(state.get("restart_to_plan")):
+        return "plan"
+    err = dict(state.get("error") or {})
+    if _has_error_payload(err):
+        return "stop"
+    return "stop"
 
 
 def build_fuzz_workflow() -> StateGraph:
@@ -10962,6 +11246,10 @@ def build_fuzz_workflow() -> StateGraph:
     graph.add_node("fix_crash", _node_fix_crash)
     graph.add_node("crash-triage", _node_crash_triage)
     graph.add_node("fix-harness", _node_fix_harness_after_run)
+    # Android fuzz workflow nodes
+    graph.add_node("android_build", _node_android_build)
+    graph.add_node("android_run", _node_android_run)
+    graph.add_node("android_crash_triage", _node_android_crash_triage)
 
     graph.set_entry_point("init")
 
@@ -10981,6 +11269,9 @@ def build_fuzz_workflow() -> StateGraph:
             return "stop"
         if _should_stage_stop(state, "synthesize"):
             return "stop"
+        # Route to Android workflow if target_runtime is android
+        if str(state.get("target_runtime") or "").strip().lower() == "android":
+            return "android_build"
         return "build"
 
     def _route_after_build(state: FuzzWorkflowRuntimeState) -> str:
@@ -11029,6 +11320,18 @@ def build_fuzz_workflow() -> StateGraph:
         nxt = _route_after_crash_analysis_state(state)
         return _apply_stage_stop_guard(state, "crash-analysis", nxt)
 
+    def _route_after_android_build(state: FuzzWorkflowRuntimeState) -> str:
+        nxt = _route_after_android_build_state(state)
+        return _apply_stage_stop_guard(state, "android_build", nxt)
+
+    def _route_after_android_run(state: FuzzWorkflowRuntimeState) -> str:
+        nxt = _route_after_android_run_state(state)
+        return _apply_stage_stop_guard(state, "android_run", nxt)
+
+    def _route_after_android_crash_triage(state: FuzzWorkflowRuntimeState) -> str:
+        nxt = _route_after_android_crash_triage_state(state)
+        return _apply_stage_stop_guard(state, "android_crash_triage", nxt)
+
     graph.add_conditional_edges(
         "init",
         _route_after_init_state,
@@ -11048,12 +11351,15 @@ def build_fuzz_workflow() -> StateGraph:
             "re-run": "re-run",
             "crash-analysis": "crash-analysis",
             "repro_crash": "re-build",
+            "android_build": "android_build",
+            "android_run": "android_run",
+            "android_crash_triage": "android_crash_triage",
             "stop": END,
         },
     )
     graph.add_conditional_edges("analysis", _route_after_analysis, {"plan": "plan", "stop": END})
     graph.add_conditional_edges("plan", _route_after_plan, {"synthesize": "synthesize", "stop": END})
-    graph.add_conditional_edges("synthesize", _route_after_synthesize, {"build": "build", "stop": END})
+    graph.add_conditional_edges("synthesize", _route_after_synthesize, {"build": "build", "android_build": "android_build", "stop": END})
     graph.add_conditional_edges(
         "build",
         _route_after_build,
@@ -11119,6 +11425,23 @@ def build_fuzz_workflow() -> StateGraph:
         "repro_crash",
         _route_after_re_build,
         {"re-run": "re-run", "fix_crash": "fix_crash", "plan": "plan", "stop": END},
+    )
+
+    # Android workflow edges
+    graph.add_conditional_edges(
+        "android_build",
+        _route_after_android_build,
+        {"android_run": "android_run", "plan": "plan", "stop": END},
+    )
+    graph.add_conditional_edges(
+        "android_run",
+        _route_after_android_run,
+        {"android_crash_triage": "android_crash_triage", "plan": "plan", "stop": END},
+    )
+    graph.add_conditional_edges(
+        "android_crash_triage",
+        _route_after_android_crash_triage,
+        {"android_build": "android_build", "plan": "plan", "stop": END},
     )
 
     return graph

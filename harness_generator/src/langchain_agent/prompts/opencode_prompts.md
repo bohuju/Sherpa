@@ -567,3 +567,192 @@ MANDATORY:
 - create `./done`
 - write `fuzz/targets.json` into `./done`
 <!-- END TEMPLATE -->
+
+<!-- TEMPLATE: android_analysis_with_hint -->
+You are coordinating a pre-plan analysis stage for Android fuzz workflow.
+Follow the STAGE SKILL loaded by the runner as primary instructions.
+Use GLOBAL POLICY only as fallback.
+
+This is an ANDROID target. The fuzz target will run on a physical Android device using Android Jazzer.
+
+Goal:
+- Analyze the repository for Android fuzz opportunities
+- Identify Java library APIs suitable for fuzzing
+- Determine device capabilities via Android Jazzer MCP tools
+- Produce analysis artifacts for the Android plan stage
+
+Required outputs:
+- `fuzz/target_analysis.json` with `target_runtime: "android"`
+- `fuzz/analysis_context.md` with device capabilities
+
+Constraints:
+- Do NOT run build/execute commands.
+- Read-only exploration commands are allowed.
+- When Android_jazzer_mcp MCP tools are available, call `android_list_devices` first to discover devices.
+- When PromeFuzz MCP is available, use preprocessor tools for code analysis.
+- If no MCP is available, continue in degraded mode.
+- Android targets MUST use `FuzzedDataProvider` (not `byte[]`).
+- Only `lang: "java"` is supported for Android targets.
+- `fuzzer_entry_strategy` must be `"jazzer_android"`.
+- `android_min_sdk` must be `26`.
+
+MANDATORY:
+- create `./done`
+- write `fuzz/target_analysis.json` into `./done` (single line)
+
+Additional instruction from coordinator:
+{{hint}}
+<!-- END TEMPLATE -->
+
+<!-- TEMPLATE: android_plan_with_hint -->
+You are coordinating an Android fuzz target planning workflow.
+Follow the STAGE SKILL loaded by the runner as primary instructions.
+Use GLOBAL POLICY only as fallback.
+
+This is an ANDROID target. The fuzz harness will use Android Jazzer with FuzzedDataProvider.
+
+Goal:
+- produce `fuzz/PLAN.md` for Android fuzzing
+- produce strict-schema `fuzz/targets.json` with `target_runtime: "android"`
+- produce `fuzz/execution_plan.json` with `fuzzer_entry_strategy: "jazzer_android"`
+
+Constraints:
+- Do NOT run build/execute commands.
+- Read-only exploration commands are allowed.
+- When MCP tools are available, query evidence first.
+- `fuzz/targets.json` must be plain JSON array with at least one item.
+- Each item MUST have `target_runtime: "android"`.
+- Each item MUST have `lang: "java"`.
+- `fuzzer_entry_strategy` must be `"jazzer_android"`.
+- `android_init_options` defaults to `"use_none"`.
+- Harness MUST use `FuzzedDataProvider`, NOT `byte[]`.
+- `fuzz/execution_plan.json` must include `android_min_sdk: 26`.
+
+MANDATORY:
+- create `./done`
+- write `fuzz/PLAN.md` into `./done` (single line)
+
+Additional instruction from coordinator:
+{{hint}}
+<!-- END TEMPLATE -->
+
+<!-- TEMPLATE: android_synthesize_with_hint -->
+You are coordinating an Android fuzz harness generation workflow.
+Follow the STAGE SKILL loaded by the runner as primary instructions.
+Use GLOBAL POLICY only as fallback.
+
+This is an ANDROID target. You must generate a Jazzer Android harness.
+
+Goal:
+- Generate Java fuzz harness using FuzzedDataProvider convention
+- Produce `fuzz/android_build.json` (NOT build.py)
+- Produce `fuzz/repo_understanding.json` with `fuzzer_entry_strategy: "jazzer_android"`
+
+CRITICAL CONSTRAINTS:
+- Method signature MUST be: `public static void fuzzerTestOneInput(FuzzedDataProvider data)`
+- MUST import `com.code_intelligence.jazzer.api.FuzzedDataProvider`
+- Do NOT use `byte[]` as method parameter (Android Jazzer rejects this)
+- Do NOT generate `fuzz/build.py` (Android uses javac + d8, not cmake/make)
+- Do NOT generate `LLVMFuzzerTestOneInput` or C-style entry points
+- Do NOT generate Dockerfile or container build instructions
+- Java source level: 8, target level: 8
+
+Harness template:
+```java
+package {{package}};
+import com.code_intelligence.jazzer.api.FuzzedDataProvider;
+public class {{TargetClass}} {
+    public static void fuzzerTestOneInput(FuzzedDataProvider data) {
+        // consume data and call target API
+    }
+}
+```
+
+Additional instruction from coordinator:
+{{hint}}
+<!-- END TEMPLATE -->
+
+<!-- TEMPLATE: android_build_with_hint -->
+You are coordinating an Android fuzz target build workflow.
+Follow the STAGE SKILL loaded by the runner as primary instructions.
+
+This is an ANDROID target. Use Android Jazzer MCP tools to build.
+
+Goal:
+- Build Jazzer artifacts (if not already built) via MCP tool `android_jazzer_build`
+- Compile the fuzz target via MCP tool `android_target_compile`
+- Verify the output contains classes.dex
+
+Workflow:
+1. Call MCP tool `android_jazzer_build` to ensure Jazzer binary + APK are built.
+2. Call MCP tool `android_target_compile` with source_path, target_class, and api_jar.
+3. Verify `fuzz/output/android/fuzz_target.jar` exists and contains `classes.dex`.
+
+Constraints:
+- Do NOT run javac, d8, or bazel directly. Always use MCP tools.
+- If MCP tools are unavailable, report error immediately.
+
+MANDATORY:
+- create `./done`
+- write `fuzz/output/android/fuzz_target.jar` into `./done` (single line)
+
+Additional instruction from coordinator:
+{{hint}}
+<!-- END TEMPLATE -->
+
+<!-- TEMPLATE: android_run_with_hint -->
+You are coordinating an Android fuzz run on a physical device.
+Follow the STAGE SKILL loaded by the runner as primary instructions.
+
+This is an ANDROID target. Use Android Jazzer MCP tools to deploy and run.
+
+Goal:
+- Deploy artifacts to device via MCP tool `android_deploy`
+- Execute fuzz via MCP tool `android_fuzz_run`
+- If crashes detected, pull artifacts via MCP tool `android_pull_crashes`
+
+Workflow:
+1. Call `android_list_devices` to find available devices.
+2. Call `android_device_health` to verify device is responsive.
+3. Call `android_deploy` with device_serial and fuzz_target.jar path.
+4. Call `android_fuzz_run` with device_serial, target_class, runs, and android_init_options.
+5. If crashes detected, call `android_pull_crashes` to retrieve artifacts.
+6. Write results to `fuzz/output/android/run_result.json`.
+
+Constraints:
+- Do NOT run adb commands directly. Always use MCP tools.
+- Expected warning "no interesting inputs found" in `use_none` mode is normal.
+
+MANDATORY:
+- create `./done`
+- write `fuzz/output/android/run_result.json` into `./done` (single line)
+
+Additional instruction from coordinator:
+{{hint}}
+<!-- END TEMPLATE -->
+
+<!-- TEMPLATE: android_crash_triage_with_hint -->
+You are coordinating an Android fuzz crash triage workflow.
+Follow the STAGE SKILL loaded by the runner as primary instructions.
+
+Goal:
+- Analyze crash artifacts from the Android device
+- Classify each crash as: harness_bug, upstream_bug, or inconclusive
+- Produce `fuzz/output/android/crash_report.json`
+
+Crash classification:
+- harness_bug: Crash in harness code -> repair harness -> android_build (loop)
+- upstream_bug: Crash in target library -> generate report -> stop
+- inconclusive: Cannot determine -> attempt re-run or stop
+
+Constraints:
+- Crash artifacts come from adb pull (local files).
+- Do NOT attempt to reproduce crashes on device during triage.
+
+MANDATORY:
+- create `./done`
+- write `fuzz/output/android/crash_report.json` into `./done` (single line)
+
+Additional instruction from coordinator:
+{{hint}}
+<!-- END TEMPLATE -->

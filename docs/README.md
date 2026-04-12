@@ -19,7 +19,10 @@
 5. [`PROMEFUZZ_MCP_TECHNICAL_SPEC.md`](PROMEFUZZ_MCP_TECHNICAL_SPEC.md)
    PromeFuzz companion + HTTP MCP + embedding/RAG + 新增字段技术细节。
 
-6. [`STANDARD_CHANGE_PROCESS.md`](STANDARD_CHANGE_PROCESS.md)
+6. [`android_fuzz_flow.md`](android_fuzz_flow.md)
+   Android Jazzer MCP 集成设计：MCP 工具规格、Android 工作流阶段、Skills、配置。
+
+7. [`STANDARD_CHANGE_PROCESS.md`](STANDARD_CHANGE_PROCESS.md)
    变更、验证、发布与文档同步流程。
 
 ## 部署与运行
