@@ -19,7 +19,3 @@ class TriageError(SherpaError):
 
 class ConfigError(SherpaError):
     """Configuration validation or loading failure."""
-
-
-class K8sJobError(SherpaError):
-    """Kubernetes job submission, execution, or timeout failure."""

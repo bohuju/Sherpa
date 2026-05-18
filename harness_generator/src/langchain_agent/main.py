@@ -2,7 +2,6 @@
 from __future__ import annotations
 from loguru import logger
 
-from errors import K8sJobError
 from fastapi import FastAPI, Body, HTTPException, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -27,8 +26,6 @@ from contextlib import asynccontextmanager
 from io import StringIO
 from pathlib import Path
 from urllib.parse import urlparse
-import base64
-import yaml
 from fuzz_relative_functions import fuzz_logic
 from job_store import JobStore, PostgresJobStore
 from persistent_config import (
@@ -100,7 +97,6 @@ _INIT_LOCK = threading.Lock()
 _JOB_STORE: JobStore | None = None
 _JOB_FUTURES_LOCK = threading.Lock()
 _JOB_FUTURES: dict[str, Future] = {}
-_K8S_METRICS_API_UNAVAILABLE_UNTIL = 0.0
 _HTTP_METRICS_LOCK = threading.Lock()
 _HTTP_REQUEST_EVENTS: deque[tuple[float, float, int]] = deque()
 
@@ -329,68 +325,6 @@ def _memory_status() -> dict[str, object]:
     }
 
 
-def _k8s_worker_resources() -> dict[str, dict[str, str]] | None:
-    request_cpu = (os.environ.get("SHERPA_K8S_JOB_CPU_REQUEST", "500m") or "").strip()
-    limit_cpu = (os.environ.get("SHERPA_K8S_JOB_CPU_LIMIT", "2") or "").strip()
-    request_memory = (os.environ.get("SHERPA_K8S_JOB_MEMORY_REQUEST", "4Gi") or "").strip()
-    limit_memory = (os.environ.get("SHERPA_K8S_JOB_MEMORY_LIMIT", "64Gi") or "").strip()
-
-    requests: dict[str, str] = {}
-    limits: dict[str, str] = {}
-    if request_cpu:
-        requests["cpu"] = request_cpu
-    if request_memory:
-        requests["memory"] = request_memory
-    if limit_cpu:
-        limits["cpu"] = limit_cpu
-    if limit_memory:
-        limits["memory"] = limit_memory
-    if not requests and not limits:
-        return None
-
-    resources: dict[str, dict[str, str]] = {}
-    if requests:
-        resources["requests"] = requests
-    if limits:
-        resources["limits"] = limits
-    return resources
-
-
-def _k8s_worker_memory_limit() -> str:
-    return (os.environ.get("SHERPA_K8S_JOB_MEMORY_LIMIT", "64Gi") or "").strip()
-
-
-def _memory_text_to_mb(raw: str) -> int:
-    txt = str(raw or "").strip()
-    if not txt:
-        return 0
-    units = {
-        "Ki": 1 / 1024,
-        "Mi": 1,
-        "Gi": 1024,
-        "Ti": 1024 * 1024,
-        "K": 1000 / (1024 * 1024),
-        "M": 1000 * 1000 / (1024 * 1024),
-        "G": 1000 * 1000 * 1000 / (1024 * 1024),
-        "T": 1000 * 1000 * 1000 * 1000 / (1024 * 1024),
-    }
-    for suffix, mul in units.items():
-        if txt.endswith(suffix):
-            try:
-                return max(0, int(float(txt[: -len(suffix)]) * float(mul)))
-            except (ValueError, TypeError):
-                return 0
-    try:
-        # Bare number: treat as bytes.
-        return max(0, int(int(float(txt)) / (1024 * 1024)))
-    except (ValueError, TypeError):
-        return 0
-
-
-def _k8s_worker_memory_limit_mb() -> int:
-    return _memory_text_to_mb(_k8s_worker_memory_limit())
-
-
 def _docker_cli(args: list[str], *, timeout: int = 20) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
@@ -407,293 +341,15 @@ def _docker_cli(args: list[str], *, timeout: int = 20) -> tuple[int, str, str]:
         return 1, "", str(e)
 
 
-_SUPPORTED_EXECUTOR_MODES = {"k8s_job", "docker"}
+_SUPPORTED_EXECUTOR_MODES = {"docker"}
 
 def _executor_mode() -> str:
     mode = (os.environ.get("SHERPA_EXECUTOR_MODE", "docker") or "").strip().lower()
     if mode and mode not in _SUPPORTED_EXECUTOR_MODES:
         raise RuntimeError(
-            f"unsupported executor mode: {mode}. Supported: {', '.join(sorted(_SUPPORTED_EXECUTOR_MODES))}"
+            f"unsupported executor mode: {mode}. Supported: docker"
         )
     return mode
-
-
-def _k8s_enabled() -> bool:
-    return True
-
-
-def _k8s_namespace() -> str:
-    return (os.environ.get("SHERPA_K8S_NAMESPACE", "sherpa") or "").strip() or "sherpa"
-
-
-def _k8s_worker_image() -> str:
-    return (os.environ.get("SHERPA_K8S_WORKER_IMAGE", "sherpa-web:latest") or "").strip()
-
-
-def _k8s_kubectl_bin() -> str:
-    return (os.environ.get("SHERPA_KUBECTL_BIN", "kubectl") or "").strip() or "kubectl"
-
-
-def _k8s_keep_finished_jobs() -> bool:
-    raw = (os.environ.get("SHERPA_K8S_KEEP_FINISHED_JOBS", "0") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _k8s_job_ttl_seconds() -> int:
-    try:
-        return max(0, int(os.environ.get("SHERPA_K8S_JOB_TTL_SECONDS", "3600")))
-    except (ValueError, TypeError):
-        return 3600
-
-
-def _kubectl(args: list[str], *, input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-    cmd = [_k8s_kubectl_bin(), "-n", _k8s_namespace(), *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=input_text,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
-    except (OSError, subprocess.SubprocessError) as e:
-        return 1, "", str(e)
-
-
-def _k8s_job_name(job_id: str, *, resumed: bool, stage: str | None = None, seq: int | None = None) -> str:
-    suffix = "resume" if resumed else "new"
-    stage_part = (stage or "").strip().lower()
-    if stage_part:
-        stage_part = re.sub(r"[^a-z0-9-]+", "-", stage_part)[:16]
-    idx_part = f"-{int(seq)}" if seq is not None else ""
-    if stage_part:
-        return f"sherpa-fuzz-{job_id[:10]}-{suffix}-{stage_part}{idx_part}"
-    return f"sherpa-fuzz-{job_id[:16]}-{suffix}"
-
-
-def _k8s_result_paths(job_id: str, *, stage: str | None = None, seq: int | None = None) -> tuple[Path, Path]:
-    base = Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")).expanduser().resolve()
-    root = base / "_k8s_jobs" / job_id
-    stage_part = (stage or "").strip().lower()
-    if stage_part:
-        stage_part = re.sub(r"[^a-z0-9-]+", "-", stage_part)[:16]
-        prefix = f"stage-{int(seq or 0):02d}-{stage_part}"
-    else:
-        prefix = "result"
-    return (root / f"{prefix}.json", root / f"{prefix}.error.txt")
-
-
-def _k8s_analysis_companion_enabled() -> bool:
-    raw = (os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_ENABLED", "1") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _k8s_analysis_companion_name(job_id: str) -> str:
-    return f"sherpa-promefuzz-{job_id[:10]}"
-
-
-def _k8s_analysis_companion_service_name(job_id: str) -> str:
-    return _k8s_analysis_companion_name(job_id)
-
-
-def _k8s_analysis_companion_image() -> str:
-    return (os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_IMAGE") or _k8s_worker_image()).strip()
-
-
-def _k8s_analysis_companion_port() -> int:
-    raw = (os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_PORT") or "18080").strip()
-    try:
-        port = int(raw)
-    except (ValueError, TypeError):
-        port = 18080
-    return max(1, min(port, 65535))
-
-
-def _k8s_analysis_companion_mcp_path() -> str:
-    raw = (os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_MCP_PATH") or "/mcp").strip()
-    if not raw:
-        return "/mcp"
-    if not raw.startswith("/"):
-        return f"/{raw}"
-    return raw
-
-
-def _k8s_openrouter_embedding_secret_name() -> str:
-    return (os.environ.get("SHERPA_K8S_OPENROUTER_EMBEDDING_SECRET_NAME", "sherpa-openrouter-embedding") or "").strip()
-
-
-def _k8s_analysis_companion_url(job_id: str) -> str:
-    svc = _k8s_analysis_companion_service_name(job_id)
-    ns = _k8s_namespace()
-    port = _k8s_analysis_companion_port()
-    path = _k8s_analysis_companion_mcp_path()
-    return f"http://{svc}.{ns}.svc.cluster.local:{port}{path}"
-
-
-def _k8s_analysis_companion_manifest(*, pod_name: str, job_id: str) -> str:
-    pvc_output = (os.environ.get("SHERPA_K8S_PVC_OUTPUT", "sherpa-shared-output") or "").strip()
-    image = _k8s_analysis_companion_image()
-    mcp_port = _k8s_analysis_companion_port()
-    mcp_path = _k8s_analysis_companion_mcp_path()
-    mcp_url = _k8s_analysis_companion_url(job_id)
-    command = (
-        os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_COMMAND")
-        or (
-            "set -eu\n"
-            "export PYTHONUNBUFFERED=1\n"
-            "/usr/local/bin/python /app/harness_generator/src/langchain_agent/promefuzz_companion.py &\n"
-            "COMPANION_PID=$!\n"
-            "exec /usr/local/bin/python -m promefuzz_mcp.server start "
-            "--skip-build --transport streamable-http --host 0.0.0.0 "
-            f"--port {mcp_port} --mcp-path {mcp_path}\n"
-        )
-    ).strip()
-    companion_env_names = [
-        "SHERPA_PROMEFUZZ_MCP_ROOT",
-        "SHERPA_PROMEFUZZ_BUILD_BINARIES",
-        "SHERPA_PROMEFUZZ_MAX_SOURCE_FILES",
-        "SHERPA_PROMEFUZZ_POLL_SEC",
-        "SHERPA_PROMEFUZZ_REFRESH_SEC",
-        "SHERPA_PROMEFUZZ_RUN_ONCE",
-        "SHERPA_PROMEFUZZ_REPO_ROOT_HINT",
-    ]
-    companion_env: list[dict[str, str]] = [
-        {"name": "SHERPA_JOB_ID", "value": job_id},
-        {"name": "SHERPA_OUTPUT_DIR", "value": (os.environ.get("SHERPA_OUTPUT_DIR") or "/shared/output").strip()},
-        {"name": "SHERPA_PROMEFUZZ_MCP_PORT", "value": str(mcp_port)},
-        {"name": "SHERPA_PROMEFUZZ_MCP_PATH", "value": mcp_path},
-        {"name": "SHERPA_PROMEFUZZ_MCP_URL", "value": mcp_url},
-        {"name": "PYTHONPATH", "value": "/app/promefuzz-mcp"},
-    ]
-    companion_env_from: list[dict[str, object]] = []
-    embedding_secret = _k8s_openrouter_embedding_secret_name()
-    if embedding_secret:
-        companion_env_from.append({"secretRef": {"name": embedding_secret, "optional": True}})
-    for name in companion_env_names:
-        value = str(os.environ.get(name) or "").strip()
-        if value:
-            companion_env.append({"name": name, "value": value})
-    if not any(str(item.get("name") or "") == "SHERPA_PROMEFUZZ_RUN_ONCE" for item in companion_env):
-        companion_env.append({"name": "SHERPA_PROMEFUZZ_RUN_ONCE", "value": "0"})
-    manifest = {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": pod_name,
-            "labels": {
-                "app.kubernetes.io/name": "sherpa",
-                "sherpa/job-id": job_id,
-                "sherpa/job-kind": "analysis-companion",
-            },
-        },
-        "spec": {
-            "restartPolicy": "Never",
-            "serviceAccountName": (os.environ.get("SHERPA_K8S_JOB_SERVICE_ACCOUNT", "sherpa-web") or "sherpa-web"),
-            "containers": [
-                {
-                    "name": "analysis-companion",
-                    "image": image,
-                    "imagePullPolicy": (os.environ.get("SHERPA_K8S_WORKER_IMAGE_PULL_POLICY", "IfNotPresent") or "IfNotPresent"),
-                    "command": ["sh", "-lc", command],
-                    "securityContext": {
-                        "allowPrivilegeEscalation": False,
-                        "runAsNonRoot": True,
-                        "runAsUser": 10001,
-                        "runAsGroup": 10001,
-                        "capabilities": {"drop": ["ALL"]},
-                    },
-                    "env": companion_env,
-                    "envFrom": companion_env_from,
-                    "ports": [{"containerPort": mcp_port, "name": "mcp"}],
-                    "volumeMounts": [
-                        {"name": "shared-output", "mountPath": "/shared/output"},
-                    ],
-                }
-            ],
-            "volumes": [
-                {"name": "shared-output", "persistentVolumeClaim": {"claimName": pvc_output}},
-            ],
-        },
-    }
-    return yaml.safe_dump(manifest, sort_keys=False)
-
-
-def _k8s_analysis_companion_service_manifest(*, service_name: str, job_id: str) -> str:
-    mcp_port = _k8s_analysis_companion_port()
-    manifest = {
-        "apiVersion": "v1",
-        "kind": "Service",
-        "metadata": {
-            "name": service_name,
-            "labels": {
-                "app.kubernetes.io/name": "sherpa",
-                "sherpa/job-kind": "analysis-companion",
-            },
-        },
-        "spec": {
-            "selector": {
-                "app.kubernetes.io/name": "sherpa",
-                "sherpa/job-kind": "analysis-companion",
-                "sherpa/job-id": job_id,
-            },
-            "ports": [
-                {
-                    "name": "mcp",
-                    "port": mcp_port,
-                    "targetPort": mcp_port,
-                }
-            ],
-        },
-    }
-    return yaml.safe_dump(manifest, sort_keys=False)
-
-
-def _k8s_start_analysis_companion(job_id: str) -> tuple[str, str, str]:
-    if not _k8s_analysis_companion_enabled():
-        return "", "", ""
-    pod_name = _k8s_analysis_companion_name(job_id)
-    service_name = _k8s_analysis_companion_service_name(job_id)
-    mcp_url = _k8s_analysis_companion_url(job_id)
-    pod_ok = False
-    svc_ok = False
-    pod_rc, pod_out, _ = _kubectl(["get", "pod", pod_name, "-o", "json"], timeout=15)
-    if pod_rc == 0:
-        try:
-            pod_doc = json.loads(pod_out)
-            phase = str(((pod_doc.get("status") or {}) if isinstance(pod_doc, dict) else {}).get("phase") or "").strip().lower()
-            pod_ok = phase == "running"
-        except (json.JSONDecodeError, ValueError, KeyError):
-            pod_ok = False
-    svc_rc, _, _ = _kubectl(["get", "service", service_name], timeout=15)
-    svc_ok = svc_rc == 0
-    if pod_ok and svc_ok:
-        return pod_name, service_name, mcp_url
-    _kubectl(["delete", "pod", pod_name, "--ignore-not-found=true"], timeout=20)
-    _kubectl(["delete", "service", service_name, "--ignore-not-found=true"], timeout=20)
-    service_manifest = _k8s_analysis_companion_service_manifest(service_name=service_name, job_id=job_id)
-    svc_rc, svc_out, svc_err = _kubectl(["apply", "-f", "-"], input_text=service_manifest, timeout=30)
-    if svc_rc != 0:
-        raise RuntimeError(
-            f"failed to create analysis companion service {service_name}: {(svc_out + svc_err).strip()}"
-        )
-    manifest = _k8s_analysis_companion_manifest(pod_name=pod_name, job_id=job_id)
-    rc, out, err = _kubectl(["apply", "-f", "-"], input_text=manifest, timeout=30)
-    if rc != 0:
-        raise RuntimeError(f"failed to start analysis companion {pod_name}: {(out + err).strip()}")
-    return pod_name, service_name, mcp_url
-
-
-def _k8s_stop_analysis_companion(pod_name: str, service_name: str = "") -> None:
-    if not pod_name and not service_name:
-        return
-    if pod_name:
-        _kubectl(["delete", "pod", pod_name, "--ignore-not-found=true"], timeout=20)
-    if service_name:
-        _kubectl(["delete", "service", service_name, "--ignore-not-found=true"], timeout=20)
 
 
 def _analysis_companion_status_for_job(job_id: str) -> dict[str, object]:
@@ -701,7 +357,7 @@ def _analysis_companion_status_for_job(job_id: str) -> dict[str, object]:
     if not jid:
         return {}
     base = Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")).expanduser()
-    status_path = base / "_k8s_jobs" / jid / "promefuzz" / "status.json"
+    status_path = base / "_jobs" / jid / "promefuzz" / "status.json"
     if not status_path.is_file():
         return {}
     try:
@@ -741,7 +397,7 @@ def _analysis_companion_status_for_job(job_id: str) -> dict[str, object]:
         if key in parsed:
             out[key] = parsed.get(key)
     if "mcp_url" not in out:
-        out["mcp_url"] = _k8s_analysis_companion_url(jid)
+        out["mcp_url"] = ""
     if "mcp_ready" not in out:
         out["mcp_ready"] = False
     if "last_error" not in out:
@@ -763,822 +419,6 @@ def _analysis_context_path_for_repo(repo_root: str | None) -> Path | None:
 def _has_reusable_analysis_context(repo_root: str | None) -> bool:
     analysis_path = _analysis_context_path_for_repo(repo_root)
     return bool(analysis_path and analysis_path.is_file())
-
-
-def _k8s_analysis_companion_timeout_sec() -> int:
-    raw = (os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_TIMEOUT_SEC") or "180").strip()
-    try:
-        return max(10, min(int(raw), 3600))
-    except (ValueError, TypeError):
-        return 180
-
-
-def _k8s_analysis_require_rag_ready() -> bool:
-    raw = (os.environ.get("SHERPA_K8S_ANALYSIS_REQUIRE_RAG_READY", "1") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _k8s_analysis_rag_wait_timeout_sec() -> int:
-    raw = (os.environ.get("SHERPA_K8S_ANALYSIS_RAG_WAIT_TIMEOUT_SEC", "120") or "").strip()
-    try:
-        return max(10, min(int(raw), 3600))
-    except (ValueError, TypeError):
-        return 120
-
-
-def _analysis_companion_is_ready(status_doc: dict[str, object], *, require_rag: bool) -> bool:
-    if not isinstance(status_doc, dict) or not status_doc:
-        return False
-    state = str(status_doc.get("state") or "").strip().lower()
-    if state in {"failed", "pod_failed", "pod_succeeded"}:
-        return False
-    mcp_ready = bool(status_doc.get("mcp_ready"))
-    if not mcp_ready:
-        return False
-    if not require_rag:
-        return True
-    return bool(status_doc.get("rag_ok"))
-
-
-def _k8s_wait_analysis_companion_result(
-    job_id: str,
-    pod_name: str,
-    *,
-    timeout_sec: int,
-    require_rag: bool = False,
-) -> dict[str, object]:
-    start = time.time()
-    poll_sec = max(1, min(10, int((os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_POLL_SEC") or "2").strip() or "2")))
-    latest_status: dict[str, object] = {}
-    while (time.time() - start) < timeout_sec:
-        status_doc = _analysis_companion_status_for_job(job_id)
-        if status_doc:
-            latest_status = dict(status_doc)
-            if _analysis_companion_is_ready(status_doc, require_rag=require_rag):
-                return latest_status
-            state = str(status_doc.get("state") or "").strip().lower()
-            if state in {"degraded", "failed"}:
-                return latest_status
-        rc, out, _ = _kubectl(["get", "pod", pod_name, "-o", "json"], timeout=10)
-        if rc == 0:
-            try:
-                doc = json.loads(out)
-            except (json.JSONDecodeError, ValueError):
-                doc = {}
-            phase = str(((doc.get("status") or {}) if isinstance(doc, dict) else {}).get("phase") or "").strip().lower()
-            if phase in {"succeeded", "failed"}:
-                status_doc = _analysis_companion_status_for_job(job_id)
-                if status_doc:
-                    return dict(status_doc)
-                if not latest_status:
-                    latest_status = {"state": f"pod_{phase}", "pod_phase": phase}
-                return latest_status
-        time.sleep(poll_sec)
-    wait_mode = "rag_ready" if require_rag else "mcp_ready"
-    raise TimeoutError(f"analysis companion timeout waiting for {wait_mode} after {timeout_sec}s")
-
-
-def _k8s_proxy_env_from_items() -> list[dict[str, object]]:
-    secret_name = (os.environ.get("SHERPA_K8S_PROXY_SECRET_NAME", "sherpa-runtime-proxy") or "").strip()
-    if not secret_name:
-        return []
-    return [{"secretRef": {"name": secret_name, "optional": True}}]
-
-
-def _k8s_git_env_items() -> list[dict[str, object]]:
-    items: list[dict[str, object]] = []
-    for name in ("SHERPA_GIT_MIRRORS", "SHERPA_GITHUB_MIRROR"):
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            items.append({"name": name, "value": value})
-    return items
-
-
-def _k8s_build_manifest(job_name: str, payload: dict[str, object]) -> str:
-    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    payload_b64 = base64.b64encode(payload_json.encode("utf-8")).decode("ascii")
-    cfg_model = _normalized_plain_model_value(_cfg_get().openai_model)
-    raw_model = _normalized_plain_model_value(payload.get("model")) or cfg_model
-    normalized_model = _normalized_opencode_model_value(raw_model)
-    if not normalized_model:
-        normalized_model = _normalized_opencode_model_value(cfg_model)
-    openai_model_env = _openai_model_env_value(raw_model, normalized_model)
-    ttl = _k8s_job_ttl_seconds()
-    keep_finished = _k8s_keep_finished_jobs()
-
-    config_name = (os.environ.get("SHERPA_K8S_CONFIGMAP_NAME", "sherpa-config") or "").strip()
-    llm_secret = (os.environ.get("SHERPA_K8S_LLM_SECRET_NAME", "sherpa-llm") or "").strip()
-    pg_secret = (os.environ.get("SHERPA_K8S_POSTGRES_SECRET_NAME", "sherpa-postgres") or "").strip()
-
-    pvc_tmp = (os.environ.get("SHERPA_K8S_PVC_TMP", "sherpa-shared-tmp") or "").strip()
-    pvc_output = (os.environ.get("SHERPA_K8S_PVC_OUTPUT", "sherpa-shared-output") or "").strip()
-    pvc_cfg = (os.environ.get("SHERPA_K8S_PVC_CONFIG", "sherpa-config") or "").strip()
-    pvc_logs = (os.environ.get("SHERPA_K8S_PVC_JOB_LOGS", "sherpa-job-logs") or "").strip()
-    target_node_name = str(payload.get("target_node_name") or "").strip()
-    worker_resources = _k8s_worker_resources()
-
-    manifest = {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {
-            "name": job_name,
-            "labels": {
-                "app.kubernetes.io/name": "sherpa",
-                "sherpa/job-id": str(payload.get("job_id") or ""),
-                "sherpa/job-kind": "fuzz",
-                "sherpa/stage": str(payload.get("stop_after_step") or payload.get("resume_from_step") or "full"),
-            },
-        },
-        "spec": {
-            "backoffLimit": 0,
-            "ttlSecondsAfterFinished": ttl,
-            "template": {
-                "metadata": {
-                    "labels": {
-                        "app.kubernetes.io/name": "sherpa",
-                        "sherpa/job-id": str(payload.get("job_id") or ""),
-                    },
-                },
-                "spec": {
-                    "restartPolicy": "Never",
-                    "serviceAccountName": (os.environ.get("SHERPA_K8S_JOB_SERVICE_ACCOUNT", "sherpa-web") or "sherpa-web"),
-                    "securityContext": {
-                        "seccompProfile": {"type": "RuntimeDefault"},
-                        "fsGroup": 10001,
-                        "fsGroupChangePolicy": "OnRootMismatch",
-                    },
-                    "initContainers": [
-                        {
-                            "name": "runtime-permissions",
-                            "image": _k8s_worker_image(),
-                            "imagePullPolicy": (os.environ.get("SHERPA_K8S_WORKER_IMAGE_PULL_POLICY", "IfNotPresent") or "IfNotPresent"),
-                            "command": [
-                                "sh",
-                                "-lc",
-                                (
-                                    "set -eu\n"
-                                    "for d in /app/config /app/job-logs /shared/tmp /shared/output; do\n"
-                                    '  mkdir -p "$d"\n'
-                                    "  chown 10001:10001 \"$d\" || true\n"
-                                    "  chmod 0777 \"$d\" || true\n"
-                                    "  find \"$d\" -mindepth 1 -exec chown 10001:10001 {} + || true\n"
-                                    "  find \"$d\" -mindepth 1 -exec chmod a+rwX {} + || true\n"
-                                    "done\n"
-                                ),
-                            ],
-                            "securityContext": {
-                                "allowPrivilegeEscalation": False,
-                                "runAsUser": 0,
-                                "runAsGroup": 0,
-                                "capabilities": {"drop": ["ALL"]},
-                            },
-                            "volumeMounts": [
-                                {"name": "shared-tmp", "mountPath": "/shared/tmp"},
-                                {"name": "shared-output", "mountPath": "/shared/output"},
-                                {"name": "config", "mountPath": "/app/config"},
-                                {"name": "job-logs", "mountPath": "/app/job-logs"},
-                            ],
-                        }
-                    ],
-                    "containers": [
-                        {
-                            "name": "worker",
-                            "image": _k8s_worker_image(),
-                            "imagePullPolicy": (os.environ.get("SHERPA_K8S_WORKER_IMAGE_PULL_POLICY", "IfNotPresent") or "IfNotPresent"),
-                            "command": ["python", "/app/harness_generator/src/langchain_agent/k8s_job_worker.py"],
-                            "securityContext": {
-                                "allowPrivilegeEscalation": False,
-                                "runAsNonRoot": True,
-                                "runAsUser": 10001,
-                                "runAsGroup": 10001,
-                                "capabilities": {"drop": ["ALL"]},
-                            },
-                            "env": [
-                                {"name": "SHERPA_K8S_WORKER_PAYLOAD_B64", "value": payload_b64},
-                                {"name": "OPENCODE_MODEL", "value": normalized_model},
-                                {"name": "OPENAI_MODEL", "value": openai_model_env},
-                                {"name": "OPENCODE_CONFIG", "value": str(opencode_runtime_config_path())},
-                                {"name": "SHERPA_K8S_JOB_MEMORY_LIMIT", "value": _k8s_worker_memory_limit()},
-                                *_k8s_git_env_items(),
-                            ],
-                            "envFrom": [*_k8s_proxy_env_from_items()],
-                            "volumeMounts": [
-                                {"name": "shared-tmp", "mountPath": "/shared/tmp"},
-                                {"name": "shared-output", "mountPath": "/shared/output"},
-                                {"name": "config", "mountPath": "/app/config"},
-                                {"name": "job-logs", "mountPath": "/app/job-logs"},
-                            ],
-                        }
-                    ],
-                    "volumes": [
-                        {"name": "shared-tmp", "persistentVolumeClaim": {"claimName": pvc_tmp}},
-                        {"name": "shared-output", "persistentVolumeClaim": {"claimName": pvc_output}},
-                        {"name": "config", "persistentVolumeClaim": {"claimName": pvc_cfg}},
-                        {"name": "job-logs", "persistentVolumeClaim": {"claimName": pvc_logs}},
-                    ],
-                },
-            },
-        },
-    }
-
-    env_from = [*_k8s_proxy_env_from_items()]
-    if config_name:
-        env_from.append({"configMapRef": {"name": config_name}})
-    if llm_secret:
-        env_from.append({"secretRef": {"name": llm_secret}})
-    if pg_secret:
-        env_from.append({"secretRef": {"name": pg_secret}})
-    manifest["spec"]["template"]["spec"]["containers"][0]["envFrom"] = env_from
-    if worker_resources:
-        manifest["spec"]["template"]["spec"]["containers"][0]["resources"] = worker_resources
-
-    if target_node_name:
-        manifest["spec"]["template"]["spec"]["nodeName"] = target_node_name
-
-    if keep_finished:
-        manifest["spec"]["ttlSecondsAfterFinished"] = None
-
-    return yaml.safe_dump(manifest, sort_keys=False)
-
-
-def _k8s_delete_job(job_name: str) -> None:
-    if not job_name:
-        return
-    _kubectl(["delete", "job", job_name, "--ignore-not-found=true"], timeout=20)
-
-
-def _k8s_collect_job_logs(job_name: str, *, tail: int = 200) -> str:
-    if not job_name:
-        return ""
-    rc, out, err = _kubectl(["logs", f"job/{job_name}", f"--tail={tail}"], timeout=30)
-    if rc == 0:
-        return out
-    return (out + "\n" + err).strip()
-
-
-def _k8s_get_job_pod_details(job_name: str) -> dict[str, object]:
-    if not job_name:
-        return {}
-    rc, out, _ = _kubectl(["get", "pod", "-l", f"job-name={job_name}", "-o", "json"], timeout=15)
-    if rc != 0:
-        return {}
-    try:
-        doc = json.loads(out)
-    except (json.JSONDecodeError, ValueError):
-        return {}
-    items = doc.get("items") if isinstance(doc, dict) else None
-    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-        return {}
-    pod = items[0]
-    meta = pod.get("metadata") if isinstance(pod.get("metadata"), dict) else {}
-    status = pod.get("status") if isinstance(pod.get("status"), dict) else {}
-    details: dict[str, object] = {
-        "pod_name": str(meta.get("name") or "").strip(),
-        "phase": str(status.get("phase") or "").strip(),
-    }
-    for key in ("reason", "message"):
-        val = str(status.get(key) or "").strip()
-        if val:
-            details[key] = val
-    cstats = status.get("containerStatuses")
-    if isinstance(cstats, list):
-        for cs in cstats:
-            if not isinstance(cs, dict):
-                continue
-            details["container_name"] = str(cs.get("name") or "").strip()
-            if cs.get("ready") is not None:
-                details["container_ready"] = bool(cs.get("ready"))
-            if cs.get("restartCount") is not None:
-                details["restart_count"] = int(cs.get("restartCount") or 0)
-            st = cs.get("state") if isinstance(cs.get("state"), dict) else {}
-            waiting = st.get("waiting") if isinstance(st.get("waiting"), dict) else {}
-            terminated = st.get("terminated") if isinstance(st.get("terminated"), dict) else {}
-            if waiting:
-                reason = str(waiting.get("reason") or "").strip()
-                message = str(waiting.get("message") or "").strip()
-                if reason:
-                    details["container_reason"] = reason
-                if message:
-                    details["container_message"] = message
-            if terminated:
-                reason = str(terminated.get("reason") or "").strip()
-                message = str(terminated.get("message") or "").strip()
-                if reason:
-                    details["terminated_reason"] = reason
-                if message:
-                    details["terminated_message"] = message
-                if terminated.get("exitCode") is not None:
-                    details["exit_code"] = int(terminated.get("exitCode") or 0)
-                if terminated.get("signal") is not None:
-                    details["signal"] = int(terminated.get("signal") or 0)
-                if terminated.get("startedAt") is not None:
-                    details["terminated_started_at"] = str(terminated.get("startedAt") or "")
-                if terminated.get("finishedAt") is not None:
-                    details["terminated_finished_at"] = str(terminated.get("finishedAt") or "")
-            last_state = cs.get("lastState") if isinstance(cs.get("lastState"), dict) else {}
-            last_terminated = last_state.get("terminated") if isinstance(last_state.get("terminated"), dict) else {}
-            if last_terminated:
-                last_reason = str(last_terminated.get("reason") or "").strip()
-                last_message = str(last_terminated.get("message") or "").strip()
-                if last_reason and "last_terminated_reason" not in details:
-                    details["last_terminated_reason"] = last_reason
-                if last_message and "last_terminated_message" not in details:
-                    details["last_terminated_message"] = last_message
-                if last_terminated.get("exitCode") is not None and "last_exit_code" not in details:
-                    details["last_exit_code"] = int(last_terminated.get("exitCode") or 0)
-            break
-    return details
-
-
-def _k8s_summarize_logs(logs: str, *, max_chars: int = 600) -> str:
-    txt = str(logs or "").strip()
-    if not txt:
-        return ""
-    if len(txt) <= max_chars:
-        return txt
-    return txt[-max_chars:]
-
-
-def _classify_k8s_stage_failure(stage: str, pod_details: dict[str, object], logs: str, err_txt: str) -> dict[str, object]:
-    stage_name = str(stage or "").strip().lower()
-    detail_texts = [
-        str(pod_details.get("reason") or "").strip(),
-        str(pod_details.get("message") or "").strip(),
-        str(pod_details.get("container_reason") or "").strip(),
-        str(pod_details.get("container_message") or "").strip(),
-        str(pod_details.get("terminated_reason") or "").strip(),
-        str(pod_details.get("terminated_message") or "").strip(),
-        str(pod_details.get("last_terminated_reason") or "").strip(),
-        str(pod_details.get("last_terminated_message") or "").strip(),
-        str(err_txt or "").strip(),
-        _k8s_summarize_logs(logs),
-    ]
-    joined = "\n".join(part for part in detail_texts if part).lower()
-    exit_code = pod_details.get("exit_code")
-    if exit_code is None:
-        exit_code = pod_details.get("last_exit_code")
-    try:
-        exit_code_int = int(exit_code) if exit_code is not None else None
-    except (ValueError, TypeError):
-        exit_code_int = None
-
-    error_kind = "unknown"
-    error_code = "k8s_job_failed"
-    run_error_kind = ""
-    run_terminal_reason = ""
-
-    if any(tok in joined for tok in ("oomkilled", "oom killed", "out of memory", "memory cgroup out of memory")) or exit_code_int == 137:
-        error_kind = "resource"
-        error_code = "oom_killed"
-        if stage_name == "run":
-            run_error_kind = "run_resource_exhaustion"
-            run_terminal_reason = "run_resource_exhaustion"
-    elif any(tok in joined for tok in ("deadlineexceeded", "deadline exceeded", "context deadline exceeded", "timed out", "timeout")) or exit_code_int == 143:
-        error_kind = "timeout"
-        error_code = "timeout"
-        if stage_name == "run":
-            run_error_kind = "run_timeout"
-            run_terminal_reason = "run_timeout"
-    elif stage_name == "run":
-        error_kind = "runtime"
-        error_code = "run_failed"
-        run_error_kind = "run_exception"
-        run_terminal_reason = "run_exception"
-
-    result: dict[str, object] = {
-        "stage": stage_name,
-        "error_kind": error_kind,
-        "error_code": error_code,
-        "k8s_failure": {
-            "pod_name": str(pod_details.get("pod_name") or "").strip(),
-            "phase": str(pod_details.get("phase") or "").strip(),
-            "reason": str(pod_details.get("reason") or "").strip(),
-            "message": str(pod_details.get("message") or "").strip(),
-            "container_reason": str(pod_details.get("container_reason") or "").strip(),
-            "terminated_reason": str(pod_details.get("terminated_reason") or "").strip(),
-            "exit_code": exit_code_int,
-            "logs_tail": _k8s_summarize_logs(logs),
-        },
-    }
-    if run_error_kind:
-        result["run_error_kind"] = run_error_kind
-    if run_terminal_reason:
-        result["run_terminal_reason"] = run_terminal_reason
-    return result
-
-
-class _K8sJobFailure(RuntimeError):
-    def __init__(self, message: str, *, result: dict[str, object] | None = None) -> None:
-        super().__init__(message)
-        self.result = dict(result or {})
-
-
-def _k8s_get_job_pod_phase(job_name: str) -> tuple[str, str]:
-    if not job_name:
-        return "Unknown", ""
-    rc, out, _ = _kubectl(["get", "pod", "-l", f"job-name={job_name}", "-o", "json"], timeout=15)
-    if rc != 0:
-        return "Unknown", ""
-    try:
-        doc = json.loads(out)
-    except (json.JSONDecodeError, ValueError):
-        return "Unknown", ""
-    items = doc.get("items") if isinstance(doc, dict) else None
-    if not isinstance(items, list) or not items:
-        return "Pending", "pod_not_created"
-    pod = items[0] if isinstance(items[0], dict) else {}
-    status = pod.get("status") if isinstance(pod, dict) else {}
-    if not isinstance(status, dict):
-        status = {}
-    phase = str(status.get("phase") or "Unknown")
-    detail = ""
-    cstats = status.get("containerStatuses")
-    if isinstance(cstats, list):
-        for cs in cstats:
-            if not isinstance(cs, dict):
-                continue
-            st = cs.get("state")
-            if not isinstance(st, dict):
-                continue
-            waiting = st.get("waiting")
-            if isinstance(waiting, dict):
-                reason = str(waiting.get("reason") or "").strip()
-                message = str(waiting.get("message") or "").strip()
-                if reason:
-                    detail = reason
-                    if message:
-                        detail = f"{reason}: {message}"
-                    break
-    return phase, detail
-
-
-def _k8s_wait_job(job_name: str, *, timeout_sec: int, on_progress=None) -> tuple[str, str]:
-    deadline = time.time() + max(1, timeout_sec)
-    last_phase = "Unknown"
-    last_progress = ""
-    last_progress_emit = 0.0
-    while time.time() < deadline:
-        rc, out, _ = _kubectl(["get", "job", job_name, "-o", "json"], timeout=15)
-        if rc != 0:
-            if callable(on_progress):
-                on_progress("Unknown", "get_job_failed")
-            time.sleep(2)
-            continue
-        try:
-            doc = json.loads(out)
-        except (json.JSONDecodeError, ValueError):
-            if callable(on_progress):
-                on_progress("Unknown", "bad_job_json")
-            time.sleep(2)
-            continue
-        status = doc.get("status") or {}
-        if int(status.get("succeeded") or 0) > 0:
-            return "Succeeded", last_phase
-        if int(status.get("failed") or 0) > 0:
-            return "Failed", last_phase
-        conditions = status.get("conditions") or []
-        if isinstance(conditions, list):
-            for c in conditions:
-                if not isinstance(c, dict):
-                    continue
-                if c.get("status") == "True":
-                    t = str(c.get("type") or "")
-                    if t in {"Complete", "Failed"}:
-                        return ("Succeeded" if t == "Complete" else "Failed"), last_phase
-        active = int(status.get("active") or 0)
-        if active > 0:
-            last_phase = "Running"
-        else:
-            pod_phase, pod_detail = _k8s_get_job_pod_phase(job_name)
-            if pod_phase in {"Running"}:
-                last_phase = "Running"
-            elif pod_phase in {"Pending", "Unknown"}:
-                last_phase = "Pending"
-            elif pod_phase in {"Succeeded"}:
-                last_phase = "Running"
-            else:
-                last_phase = pod_phase or "Pending"
-            if pod_detail:
-                progress = f"{last_phase}:{pod_detail}"
-            else:
-                progress = last_phase
-            now = time.time()
-            if callable(on_progress) and (progress != last_progress or (now - last_progress_emit) >= 15):
-                on_progress(last_phase, pod_detail)
-                last_progress = progress
-                last_progress_emit = now
-            time.sleep(2)
-            continue
-        now = time.time()
-        if callable(on_progress) and (last_phase != last_progress or (now - last_progress_emit) >= 15):
-            on_progress(last_phase, "")
-            last_progress = last_phase
-            last_progress_emit = now
-        time.sleep(2)
-    return "Timeout", last_phase
-
-
-def _k8s_get_job_node_name(job_name: str) -> str:
-    if not job_name:
-        return ""
-    rc, out, _ = _kubectl(
-        ["get", "pod", "-l", f"job-name={job_name}", "-o", "jsonpath={.items[0].spec.nodeName}"],
-        timeout=15,
-    )
-    if rc != 0:
-        return ""
-    return str(out or "").strip()
-
-
-def _k8s_node_can_run_job(node_name: str) -> tuple[bool, str]:
-    global _K8S_METRICS_API_UNAVAILABLE_UNTIL
-    if not node_name:
-        return False, "empty_node"
-
-    rc_get, out_get, err_get = _kubectl(["get", "node", node_name, "-o", "json"], timeout=15)
-    if rc_get != 0:
-        return False, f"get_node_failed:{(err_get or out_get).strip()}"
-    try:
-        node_doc = json.loads(out_get)
-    except (json.JSONDecodeError, ValueError) as e:
-        return False, f"bad_node_json:{e}"
-
-    spec_doc = node_doc.get("spec") if isinstance(node_doc, dict) else {}
-    if not isinstance(spec_doc, dict):
-        spec_doc = {}
-    if bool(spec_doc.get("unschedulable")):
-        return False, "node_unschedulable"
-
-    status_doc = node_doc.get("status") if isinstance(node_doc, dict) else {}
-    if not isinstance(status_doc, dict):
-        status_doc = {}
-    conds = status_doc.get("conditions")
-    ready = False
-    if isinstance(conds, list):
-        for c in conds:
-            if not isinstance(c, dict):
-                continue
-            if str(c.get("type") or "") == "Ready" and str(c.get("status") or "") == "True":
-                ready = True
-                break
-    if not ready:
-        return False, "node_not_ready"
-
-    max_cpu_pct = 95
-    max_mem_pct = 95
-    try:
-        max_cpu_pct = max(1, min(100, int(os.environ.get("SHERPA_K8S_NODE_MAX_CPU_PCT", "95"))))
-    except (ValueError, TypeError):
-        max_cpu_pct = 95
-    try:
-        max_mem_pct = max(1, min(100, int(os.environ.get("SHERPA_K8S_NODE_MAX_MEM_PCT", "95"))))
-    except (ValueError, TypeError):
-        max_mem_pct = 95
-
-    def _parse_cpu_to_millicores(raw: str) -> int | None:
-        txt = str(raw or "").strip()
-        if not txt:
-            return None
-        try:
-            if txt.endswith("m"):
-                return int(float(txt[:-1]))
-            return int(float(txt) * 1000.0)
-        except (ValueError, TypeError):
-            return None
-
-    def _parse_memory_to_bytes(raw: str) -> int | None:
-        txt = str(raw or "").strip()
-        if not txt:
-            return None
-        units = {
-            "Ki": 1024,
-            "Mi": 1024 ** 2,
-            "Gi": 1024 ** 3,
-            "Ti": 1024 ** 4,
-            "Pi": 1024 ** 5,
-            "Ei": 1024 ** 6,
-            "K": 1000,
-            "M": 1000 ** 2,
-            "G": 1000 ** 3,
-            "T": 1000 ** 4,
-            "P": 1000 ** 5,
-            "E": 1000 ** 6,
-        }
-        for suffix, mul in units.items():
-            if txt.endswith(suffix):
-                try:
-                    return int(float(txt[: -len(suffix)]) * float(mul))
-                except (ValueError, TypeError):
-                    return None
-        try:
-            return int(float(txt))
-        except (ValueError, TypeError):
-            return None
-
-    # First preference: live usage from metrics-server.
-    now_ts = time.time()
-    rc_top, out_top, err_top = _kubectl(["top", "node", node_name, "--no-headers"], timeout=10)
-    if rc_top == 0:
-        line = ""
-        for raw in (out_top or "").splitlines():
-            txt = raw.strip()
-            if txt:
-                line = txt
-                break
-        if line:
-            parts = line.split()
-            if len(parts) >= 5:
-                cpu_pct_txt = parts[2].rstrip("%")
-                mem_pct_txt = parts[4].rstrip("%")
-                try:
-                    cpu_pct = int(cpu_pct_txt)
-                    mem_pct = int(mem_pct_txt)
-                    if cpu_pct >= max_cpu_pct:
-                        return False, f"node_cpu_busy:{cpu_pct}%"
-                    if mem_pct >= max_mem_pct:
-                        return False, f"node_mem_busy:{mem_pct}%"
-                    return True, f"node_ready_cpu={cpu_pct}%_mem={mem_pct}%"
-                except (ValueError, TypeError):
-                    pass
-
-    # Fallback: request-based capacity check (works without metrics-server).
-    detail = (err_top or out_top).strip()
-    if detail and re.search(r"metrics api not available", re.sub(r"\s+", " ", detail), re.IGNORECASE):
-        try:
-            backoff_sec = int(
-                (os.environ.get("SHERPA_K8S_METRICS_API_UNAVAILABLE_BACKOFF_SEC") or "300").strip()
-            )
-        except (ValueError, TypeError):
-            backoff_sec = 300
-        _K8S_METRICS_API_UNAVAILABLE_UNTIL = now_ts + float(max(30, backoff_sec))
-
-    alloc = status_doc.get("allocatable") if isinstance(status_doc, dict) else {}
-    if not isinstance(alloc, dict):
-        alloc = {}
-    alloc_cpu_m = _parse_cpu_to_millicores(str(alloc.get("cpu") or ""))
-    alloc_mem_b = _parse_memory_to_bytes(str(alloc.get("memory") or ""))
-
-    rc_pods, out_pods, err_pods = _kubectl(
-        ["get", "pods", "-A", "--field-selector", f"spec.nodeName={node_name}", "-o", "json"],
-        timeout=20,
-    )
-    if rc_pods != 0:
-        return True, "node_ready_no_metrics_capacity_unknown"
-
-    try:
-        pods_doc = json.loads(out_pods)
-    except (json.JSONDecodeError, ValueError):
-        return True, "node_ready_no_metrics_capacity_unknown"
-
-    items = pods_doc.get("items") if isinstance(pods_doc, dict) else []
-    if not isinstance(items, list):
-        items = []
-
-    req_cpu_m = 0
-    req_mem_b = 0
-    for pod in items:
-        if not isinstance(pod, dict):
-            continue
-        pod_status = pod.get("status") if isinstance(pod.get("status"), dict) else {}
-        phase = str(pod_status.get("phase") or "").strip()
-        if phase in {"Succeeded", "Failed"}:
-            continue
-        pod_spec = pod.get("spec") if isinstance(pod.get("spec"), dict) else {}
-        containers = pod_spec.get("containers")
-        if not isinstance(containers, list):
-            containers = []
-        for c in containers:
-            if not isinstance(c, dict):
-                continue
-            resources = c.get("resources") if isinstance(c.get("resources"), dict) else {}
-            requests = resources.get("requests") if isinstance(resources.get("requests"), dict) else {}
-            cpu_m = _parse_cpu_to_millicores(str(requests.get("cpu") or "0"))
-            mem_b = _parse_memory_to_bytes(str(requests.get("memory") or "0"))
-            if cpu_m is not None and cpu_m > 0:
-                req_cpu_m += cpu_m
-            if mem_b is not None and mem_b > 0:
-                req_mem_b += mem_b
-
-    cpu_req_pct: int | None = None
-    mem_req_pct: int | None = None
-    if alloc_cpu_m and alloc_cpu_m > 0:
-        cpu_req_pct = int((float(req_cpu_m) / float(alloc_cpu_m)) * 100.0)
-    if alloc_mem_b and alloc_mem_b > 0:
-        mem_req_pct = int((float(req_mem_b) / float(alloc_mem_b)) * 100.0)
-
-    if cpu_req_pct is not None and cpu_req_pct >= max_cpu_pct:
-        return False, f"node_cpu_request_busy:{cpu_req_pct}%"
-    if mem_req_pct is not None and mem_req_pct >= max_mem_pct:
-        return False, f"node_mem_request_busy:{mem_req_pct}%"
-
-    if cpu_req_pct is not None or mem_req_pct is not None:
-        cpu_txt = f"{cpu_req_pct}%" if cpu_req_pct is not None else "n/a"
-        mem_txt = f"{mem_req_pct}%" if mem_req_pct is not None else "n/a"
-        return True, f"node_ready_req_cpu={cpu_txt}_req_mem={mem_txt}"
-
-    return True, "node_ready_no_metrics_capacity_unknown"
-
-
-def _execute_k8s_job(
-    *,
-    job_id: str,
-    job_name: str,
-    payload: dict[str, object],
-    result_path: Path,
-    error_path: Path,
-    wait_timeout: int,
-) -> tuple[object, str]:
-    manifest = _k8s_build_manifest(job_name, payload)
-    stage_name = str(payload.get("stop_after_step") or payload.get("resume_from_step") or "").strip().lower()
-    rc_apply, _, err_apply = _kubectl(["apply", "-f", "-"], input_text=manifest, timeout=60)
-    if rc_apply != 0:
-        raise RuntimeError(f"k8s job submit failed: {err_apply.strip()}")
-    _job_update(job_id, k8s_phase="Submitted")
-
-    def _progress_cb(phase: str, detail: str) -> None:
-        phase_txt = (phase or "Unknown").strip()
-        detail_txt = (detail or "").strip()
-        if detail_txt:
-            _job_update(job_id, k8s_phase=f"{phase_txt}: {detail_txt[:220]}")
-        else:
-            _job_update(job_id, k8s_phase=phase_txt)
-
-    status, last_phase = _k8s_wait_job(job_name, timeout_sec=wait_timeout, on_progress=_progress_cb)
-    _job_update(job_id, k8s_phase=status)
-    if status == "Timeout":
-        _k8s_delete_job(job_name)
-        raise RuntimeError("k8s_job_timeout")
-    if status == "Failed":
-        logs = _k8s_collect_job_logs(job_name)
-        pod_details = _k8s_get_job_pod_details(job_name)
-        err_txt = ""
-        if error_path.is_file():
-            err_txt = error_path.read_text(encoding="utf-8", errors="replace")
-        failure_result = _classify_k8s_stage_failure(stage_name, pod_details, logs, err_txt)
-        try:
-            if not error_path.is_file():
-                error_path.parent.mkdir(parents=True, exist_ok=True)
-            error_lines = [f"k8s_job_failed phase={last_phase}"]
-            pod_name = str(((failure_result.get("k8s_failure") or {}) if isinstance(failure_result, dict) else {}).get("pod_name") or "").strip()
-            if pod_name:
-                error_lines.append(f"pod={pod_name}")
-            code = str(failure_result.get("error_code") or "").strip()
-            if code:
-                error_lines.append(f"error_code={code}")
-            kind = str(failure_result.get("error_kind") or "").strip()
-            if kind:
-                error_lines.append(f"error_kind={kind}")
-            log_tail = str(((failure_result.get("k8s_failure") or {}) if isinstance(failure_result, dict) else {}).get("logs_tail") or "").strip()
-            if log_tail:
-                error_lines.append("")
-                error_lines.append(log_tail)
-            error_path.write_text("\n".join(error_lines).strip() + "\n", encoding="utf-8")
-        except OSError:
-            pass
-        try:
-            result_path.parent.mkdir(parents=True, exist_ok=True)
-            result_path.write_text(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "error": f"k8s_job_failed phase={last_phase}",
-                        "result": failure_result,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-        if not _k8s_keep_finished_jobs():
-            _k8s_delete_job(job_name)
-        msg = f"k8s_job_failed phase={last_phase}"
-        if err_txt.strip():
-            msg += f": {err_txt.strip()}"
-        elif str(failure_result.get("error_code") or "").strip():
-            msg += f": {failure_result.get('error_code')}"
-        if logs.strip():
-            logger.info(f"[job {job_id}] k8s logs tail:\n{logs}")
-        raise _K8sJobFailure(msg, result=failure_result)
-    if not result_path.is_file():
-        logs = _k8s_collect_job_logs(job_name)
-        if logs.strip():
-            logger.info(f"[job {job_id}] k8s logs tail:\n{logs}")
-        raise RuntimeError("k8s_job_missing_result")
-    raw = result_path.read_text(encoding="utf-8", errors="replace")
-    try:
-        doc = json.loads(raw)
-    except (json.JSONDecodeError, ValueError) as e:
-        raise K8sJobError(f"k8s_job_bad_result_json: {e}") from e
-    # Capture node before deleting the Job/Pod so stage pinning can persist
-    # even when keep-finished-jobs is disabled.
-    stage_node_name = _k8s_get_job_node_name(job_name)
-    if not _k8s_keep_finished_jobs():
-        _k8s_delete_job(job_name)
-    if not bool(doc.get("ok")):
-        raise RuntimeError(str(doc.get("error") or "k8s_worker_failed"))
-    return doc.get("result"), stage_node_name
 
 
 def _execute_docker_stage(
@@ -1619,80 +459,6 @@ def _execute_docker_stage(
         context_dir=(str(payload.get("context_dir") or "").strip() or None),
     )
     return result, ""
-
-
-def _k8s_stage_wait_timeout_sec(
-    *,
-    stage: str,
-    total_time_budget_sec: int,
-    run_time_budget_sec: int,
-    run_unlimited_round_budget_sec: int | None = None,
-    run_fuzzer_count: int = 1,
-    run_parallelism: int = 1,
-) -> int:
-    """Compute k8s stage wait timeout.
-
-    For run stage this is multi-round aware:
-    - finite run budget: use total run budget + grace.
-    - unlimited run budget: estimate rounds from fuzzer_count/parallelism and
-      multiply by per-round unlimited budget.
-    """
-    try:
-        grace_run = int(os.environ.get("SHERPA_K8S_RUN_TIMEOUT_GRACE_SEC", "900"))
-    except (ValueError, TypeError):
-        grace_run = 900
-    try:
-        grace_default = int(os.environ.get("SHERPA_K8S_STAGE_TIMEOUT_GRACE_SEC", "180"))
-    except (ValueError, TypeError):
-        grace_default = 180
-    try:
-        inter_round_buffer_sec = int(
-            os.environ.get("SHERPA_K8S_RUN_TIMEOUT_INTER_ROUND_BUFFER_SEC", "120")
-        )
-    except (ValueError, TypeError):
-        inter_round_buffer_sec = 120
-    if run_unlimited_round_budget_sec is None:
-        try:
-            run_unlimited_round_budget = int(
-                os.environ.get("SHERPA_RUN_UNLIMITED_ROUND_BUDGET_SEC", "7200")
-            )
-        except (ValueError, TypeError):
-            run_unlimited_round_budget = 7200
-    else:
-        run_unlimited_round_budget = int(run_unlimited_round_budget_sec)
-    try:
-        run_timeout_cap_sec = int(os.environ.get("SHERPA_K8S_RUN_TIMEOUT_MAX_SEC", "0"))
-    except (ValueError, TypeError):
-        run_timeout_cap_sec = 0
-
-    grace_run = max(60, grace_run)
-    grace_default = max(30, grace_default)
-    inter_round_buffer_sec = max(0, inter_round_buffer_sec)
-    run_unlimited_round_budget = max(300, run_unlimited_round_budget)
-
-    total_base = total_time_budget_sec if total_time_budget_sec > 0 else 7200
-    if stage != "run":
-        return max(300, total_base + grace_default)
-
-    if run_time_budget_sec > 0:
-        run_base = run_time_budget_sec
-    else:
-        safe_parallel = max(1, run_parallelism)
-        safe_fuzzer_count = max(1, run_fuzzer_count)
-        round_count = max(1, math.ceil(safe_fuzzer_count / safe_parallel))
-        run_base = (round_count * run_unlimited_round_budget) + (
-            max(0, round_count - 1) * inter_round_buffer_sec
-        )
-    try:
-        seed_gen_retry_multiplier = int(os.environ.get("SHERPA_SEED_GEN_RETRY_MULTIPLIER", "3"))
-    except (ValueError, TypeError):
-        seed_gen_retry_multiplier = 3
-    seed_gen_retry_multiplier = max(1, seed_gen_retry_multiplier)
-    run_base *= seed_gen_retry_multiplier
-    wait_timeout = max(300, run_base + grace_run)
-    if run_timeout_cap_sec > 0:
-        wait_timeout = min(wait_timeout, run_timeout_cap_sec)
-    return wait_timeout
 
 
 def _estimate_run_fuzzer_count(repo_root: str) -> int:
@@ -1744,8 +510,6 @@ def _estimate_run_parallelism(stage_ctx: dict[str, object]) -> int:
 
 
 def _list_runtime_containers_for_repo(repo_root: str) -> list[str]:
-    if _executor_mode() == "k8s_job":
-        return []
     root = str(repo_root or "").strip()
     if not root:
         return []
@@ -1768,8 +532,6 @@ def _list_runtime_containers_for_repo(repo_root: str) -> list[str]:
 
 
 def _stop_runtime_containers_for_repo(repo_root: str) -> list[str]:
-    if _executor_mode() == "k8s_job":
-        return []
     killed: list[str] = []
     for cid in _list_runtime_containers_for_repo(repo_root):
         rc, _, _ = _docker_cli(["rm", "-f", cid], timeout=20)
@@ -2361,7 +1123,7 @@ def _error_object_for_job(job: dict | None) -> dict[str, object]:
         job.get("workflow_active_step")
         or job.get("workflow_last_step")
         or result_dict.get("last_step")
-        or job.get("k8s_phase")
+
         or ""
     ).strip().lower()
     terminal = bool(result_dict.get("failed")) or str(job.get("status") or "").strip().lower() in {
@@ -2411,15 +1173,15 @@ def _error_signature_for_job(job: dict | None) -> str:
 def _runtime_mode_for_job(job: dict | None) -> str:
     if isinstance(job, dict):
         v = str(job.get("runtime_mode") or "").strip().lower()
-        if v in {"native", "docker"}:
+        if v in {"docker"}:
             return v
-    return "native" if _executor_mode() == "k8s_job" else "docker"
+    return "docker"
 
 
 def _phase_for_job(job: dict | None) -> str:
     if not isinstance(job, dict):
         return "unknown"
-    for key in ("workflow_active_step", "workflow_last_step", "k8s_phase"):
+    for key in ("workflow_active_step", "workflow_last_step"):
         val = str(job.get(key) or "").strip()
         if val:
             return val
@@ -2971,8 +1733,6 @@ def _system_status() -> dict:
     telemetry = {
         "llm_token_usage": _format_tokens_per_hour(tokens_per_hour),
         "llm_token_status": ("Active" if token_count > 0 else "--"),
-        "k8s_pod_capacity": (f"{cluster_load_pct:.0f}% CAP" if cluster_load_pct is not None else None),
-        "k8s_pod_status": ("Normal" if cluster_load_pct is not None and cluster_load_pct < 90.0 else ("Expansion Req" if cluster_load_pct is not None else None)),
         "fastapi_gateway": (f"{gateway_sli:.2f}% SLI" if gateway_sli is not None else None),
         "fastapi_status": fastapi_status,
         "agent_health_matrix": agent_health_matrix,
@@ -3029,7 +1789,7 @@ def _system_status() -> dict:
         },
         "memory": memory,
         "config": {
-            "runtime_mode": "native",
+            "runtime_mode": "docker",
             "openai_base_url": cfg.openai_base_url,
             "openai_api_key_set": bool(cfg.openai_api_key),
             "openrouter_model": cfg.openrouter_model,
@@ -3181,10 +1941,6 @@ class provider_models_request(BaseModel):
 
 
 def _resolve_job_docker_policy(request: fuzz_model, cfg: WebPersistentConfig) -> tuple[bool, str]:
-    if _executor_mode() == "k8s_job":
-        # Native runtime baseline: keep API fields for compatibility, but
-        # runtime no longer depends on docker flags/image in k8s mode.
-        return False, ""
     docker_enabled = request.docker if request.docker is not None else cfg.fuzz_use_docker
     docker_image_value = (
         (request.docker_image or "").strip()
@@ -3340,7 +2096,7 @@ def put_config(request: dict = Body(...)):
     for key in controlled_fields:
         payload[key] = getattr(current, key)
 
-    # Native runtime baseline in k8s mode; keep fields for compatibility only.
+    # Docker runtime baseline; keep fields for API compatibility only.
     payload["fuzz_use_docker"] = False
     payload["fuzz_docker_image"] = ""
     runtime_cfg = apply_llm_env_source(WebPersistentConfig(**payload))
@@ -3423,7 +2179,7 @@ def _create_job(kind: str, repo: str | None = None) -> str:
             "log_file": None,
             "cancel_requested": False,
             "last_cancel_requested_at": None,
-            "runtime_mode": _runtime_mode_for_job(None),
+            "runtime_mode": "docker",
         }
         job_payload = dict(_JOBS[job_id])
     if job_payload is not None:
@@ -3616,7 +2372,6 @@ def _job_snapshot(job_id: str) -> dict | None:
 def _enrich_job_view(view: dict) -> None:
     """Add workflow/resume/cancel tracking fields and fuzz metrics to a job API view."""
     # -- workflow & resume tracking --
-    view.setdefault("k8s_phase", None)
     view.setdefault("cancel_requested", False)
     view.setdefault("last_cancel_requested_at", None)
     view.setdefault("workflow_active_step", None)
@@ -3633,8 +2388,6 @@ def _enrich_job_view(view: dict) -> None:
     view.setdefault("last_resume_finished_at", None)
     view.setdefault("last_interrupted_at", None)
     view.setdefault("request", None)
-    view.setdefault("analysis_companion_pod", None)
-    view.setdefault("analysis_companion_service", None)
     view.setdefault("analysis_companion_url", "")
     view.setdefault("analysis_companion_ready", False)
     view.setdefault("analysis_companion_active", False)
@@ -3988,9 +2741,6 @@ def _run_fuzz_job(
     out_token = _ACTIVE_JOB_STDOUT_TEE.set(tee)
     err_token = _ACTIVE_JOB_STDERR_TEE.set(tee)
     log_sink_id: int | None = None
-    companion_pod = ""
-    companion_service = ""
-    companion_url = ""
     try:
         # Ensure per-job logs are persisted even when loguru writes directly to
         # process stderr/stdout instead of the job-aware stream wrappers.
@@ -4004,7 +2754,7 @@ def _run_fuzz_job(
         logger.info(f"[job {job_id}] start repo={request.code_url} resumed={int(resumed)} trigger={trigger}")
         if _is_cancel_requested(job_id):
             raise RuntimeError(cancel_error)
-        logger.info(f"[job {job_id}] about to dispatch k8s worker...")
+        logger.info(f"[job {job_id}] about to dispatch worker...")
         docker_enabled, docker_image_value = _resolve_job_docker_policy(request, cfg)
         total_budget_src = (
             request.total_time_budget
@@ -4052,7 +2802,7 @@ def _run_fuzz_job(
             model_value = requested_model or opencode_model_env or openai_model
         else:
             model_value = requested_model or _normalized_plain_model_value(cfg.openrouter_model)
-        runtime_mode = "native" if _executor_mode() == "k8s_job" else "docker"
+        runtime_mode = "docker"
         logger.info(
             f"[job {job_id}] params runtime={runtime_mode} "
             f"time_budget={total_budget_log} run_time_budget={run_budget_log} "
@@ -4064,7 +2814,7 @@ def _run_fuzz_job(
         )
         logger.info(f"[job {job_id}] log_file={log_file}")
         mode = _executor_mode()
-        docker_image = None if mode == "k8s_job" else docker_image_value
+        docker_image = docker_image_value
         logger.info(
             f"[job {job_id}] executor_mode={mode} "
             f"docker_image={docker_image if docker_image else '(native)'}"
@@ -4099,74 +2849,24 @@ def _run_fuzz_job(
                     max_stage_dispatches = 0
                 dispatch_count = 0
                 companion_mcp_ready = False
-                if mode == "docker":
-                    try:
-                        from promefuzz_companion import _run_once as _companion_run_once
-                        companion_root = (Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")) / "_jobs" / job_id / "promefuzz").resolve()
-                        companion_root.mkdir(parents=True, exist_ok=True)
-                        companion_status = _companion_run_once(
-                            job_id=job_id,
-                            output_root=Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")),
-                            companion_root=companion_root,
-                        )
-                        companion_mcp_ready = bool(companion_status.get("mcp_ready") or companion_status.get("state") == "ready")
-                        logger.info(
-                            f"[job {job_id}] companion in-process init: "
-                            f"state={companion_status.get('state', '-')} "
-                            f"backend={companion_status.get('analysis_backend', '-')}"
-                        )
-                    except Exception as e:
-                        logger.info(f"[job {job_id}] companion in-process init failed (continuing): {e}")
-                        companion_mcp_ready = False
-                if mode == "k8s_job" and _k8s_analysis_companion_enabled():
-                    try:
-                        companion_pod, companion_service, companion_url = _k8s_start_analysis_companion(job_id)
-                        if companion_pod:
-                            logger.info(
-                                f"[job {job_id}] analysis companion started pod={companion_pod} "
-                                f"service={companion_service or '-'}"
-                            )
-                            _job_update(
-                                job_id,
-                                analysis_companion_pod=companion_pod,
-                                analysis_companion_service=companion_service,
-                                analysis_companion_url=companion_url,
-                                analysis_companion_active=True,
-                                analysis_companion_error=None,
-                            )
-                            status_doc = _k8s_wait_analysis_companion_result(
-                                job_id,
-                                companion_pod,
-                                timeout_sec=_k8s_analysis_companion_timeout_sec(),
-                                require_rag=False,
-                            )
-                            state_txt = str(status_doc.get("state") or "").strip()
-                            backend_txt = str(status_doc.get("analysis_backend") or "").strip()
-                            err_txt = str(status_doc.get("error") or "").strip()
-                            mcp_url_txt = str(status_doc.get("mcp_url") or companion_url).strip()
-                            mcp_ready = _analysis_companion_is_ready(status_doc, require_rag=False)
-                            logger.info(
-                                f"[job {job_id}] analysis companion ready "
-                                f"state={state_txt or '-'} backend={backend_txt or '-'} "
-                                f"mcp_ready={int(mcp_ready)}"
-                            )
-                            _job_update(
-                                job_id,
-                                analysis_companion_url=mcp_url_txt or companion_url,
-                                analysis_companion_ready=mcp_ready,
-                                analysis_companion_error=(err_txt or None),
-                            )
-                            companion_mcp_ready = bool(mcp_ready)
-                    except Exception as e:
-                        logger.info(f"[job {job_id}] analysis companion failed (continuing): {e}")
-                        _job_update(
-                            job_id,
-                            analysis_companion_error=str(e),
-                            analysis_companion_active=False,
-                            analysis_companion_ready=False,
-                        )
-                        companion_mcp_ready = False
-
+                try:
+                    from promefuzz_companion import _run_once as _companion_run_once
+                    companion_root = (Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")) / "_jobs" / job_id / "promefuzz").resolve()
+                    companion_root.mkdir(parents=True, exist_ok=True)
+                    companion_status = _companion_run_once(
+                        job_id=job_id,
+                        output_root=Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")),
+                        companion_root=companion_root,
+                    )
+                    companion_mcp_ready = bool(companion_status.get("mcp_ready") or companion_status.get("state") == "ready")
+                    logger.info(
+                        f"[job {job_id}] companion in-process init: "
+                        f"state={companion_status.get('state', '-')} "
+                        f"backend={companion_status.get('analysis_backend', '-')}"
+                    )
+                except Exception as e:
+                    logger.info(f"[job {job_id}] companion in-process init failed (continuing): {e}")
+                    companion_mcp_ready = False
                 while current_stage:
                     stage = current_stage
                     dispatch_count += 1
@@ -4175,45 +2875,6 @@ def _run_fuzz_job(
                     idx = dispatch_count
                     if _is_cancel_requested(job_id):
                         raise RuntimeError(cancel_error)
-                    if (
-                        mode == "k8s_job"
-                        and stage == "plan"
-                        and companion_pod
-                        and _k8s_analysis_require_rag_ready()
-                    ):
-                        try:
-                            rag_status = _k8s_wait_analysis_companion_result(
-                                job_id,
-                                companion_pod,
-                                timeout_sec=_k8s_analysis_rag_wait_timeout_sec(),
-                                require_rag=True,
-                            )
-                            rag_ready = _analysis_companion_is_ready(rag_status, require_rag=True)
-                            mcp_url_txt = str(rag_status.get("mcp_url") or companion_url).strip()
-                            err_txt = str(rag_status.get("error") or rag_status.get("last_error") or "").strip()
-                            companion_mcp_ready = rag_ready
-                            _job_update(
-                                job_id,
-                                analysis_companion_url=mcp_url_txt or companion_url,
-                                analysis_companion_ready=rag_ready,
-                                analysis_companion_error=(None if rag_ready else (err_txt or "rag_not_ready")),
-                            )
-                            if not rag_ready:
-                                logger.info(
-                                    f"[job {job_id}] analysis companion not rag-ready before plan "
-                                    f"(state={str(rag_status.get('state') or '-')} rag_ok={int(bool(rag_status.get('rag_ok')))}); "
-                                    "degraded continue without MCP injection"
-                                )
-                        except Exception as e:
-                            companion_mcp_ready = False
-                            _job_update(
-                                job_id,
-                                analysis_companion_ready=False,
-                                analysis_companion_error=f"rag_wait_timeout:{e}",
-                            )
-                            logger.info(
-                                f"[job {job_id}] analysis companion rag wait failed (continuing): {e}"
-                            )
                     if stage == "analysis" and _has_reusable_analysis_context(current_repo_root):
                         analysis_context_path = _analysis_context_path_for_repo(current_repo_root)
                         reusable_path = str(analysis_context_path or "")
@@ -4240,19 +2901,11 @@ def _run_fuzz_job(
                                 "result": stage_result,
                             }
                         )
-                        if mode == "k8s_job":
-                            _job_update(
-                                job_id,
-                                workflow_last_step=stage,
-                                workflow_active_step="",
-                                k8s_phase="analysis:Reused",
-                            )
-                        else:
-                            _job_update(
-                                job_id,
-                                workflow_last_step=stage,
-                                workflow_active_step="",
-                            )
+                        _job_update(
+                            job_id,
+                            workflow_last_step=stage,
+                            workflow_active_step="",
+                        )
                         logger.info(
                             f"[job {job_id}] stage {stage} reused existing analysis context: "
                             f"{reusable_path or '(unknown path)'}"
@@ -4262,43 +2915,15 @@ def _run_fuzz_job(
                         continue
                     if current_repo_root:
                         context_dir = str(context_dir_for_repo_root(current_repo_root) or context_dir).strip()
-                    if mode == "k8s_job":
-                        job_name = _k8s_job_name(job_id, resumed=resumed, stage=stage, seq=idx)
-                        result_path, error_path = _k8s_result_paths(job_id, stage=stage, seq=idx)
-                        stage_job_names.append(job_name)
-                        _job_update(
-                            job_id,
-                            k8s_job_name=job_name,
-                            k8s_job_names=stage_job_names,
-                            k8s_result_path=str(result_path),
-                            k8s_error_path=str(error_path),
-                            k8s_phase=f"{stage}:Submitting",
-                            workflow_active_step=stage,
-                        )
-                        can_pin_node = False
-                        if current_node_name:
-                            can_pin_node, node_check_reason = _k8s_node_can_run_job(current_node_name)
-                            if not can_pin_node:
-                                logger.info(
-                                    f"[job {job_id}] stage {stage} skip node pinning ({current_node_name}): {node_check_reason}"
-                                )
-                            else:
-                                if node_check_reason in {"node_ready", "node_ready_no_metrics"}:
-                                    logger.info(f"[job {job_id}] stage {stage} node pinning on {current_node_name}")
-                                else:
-                                    logger.info(
-                                        f"[job {job_id}] stage {stage} node pinning on {current_node_name}: {node_check_reason}"
-                                    )
-                    else:
-                        job_name = f"docker-{job_id}-{stage}-{idx}"
-                        result_path = _JOB_LOGS_DIR / job_id / f"stage-{stage}.json"
-                        error_path = _JOB_LOGS_DIR / job_id / f"stage-{stage}-error.txt"
-                        stage_job_names.append(job_name)
-                        _job_update(
-                            job_id,
-                            workflow_active_step=stage,
-                        )
-                        can_pin_node = False
+                    job_name = f"docker-{job_id}-{stage}-{idx}"
+                    result_path = _JOB_LOGS_DIR / job_id / f"stage-{stage}.json"
+                    error_path = _JOB_LOGS_DIR / job_id / f"stage-{stage}-error.txt"
+                    stage_job_names.append(job_name)
+                    _job_update(
+                        job_id,
+                        workflow_active_step=stage,
+                    )
+                    can_pin_node = False
 
                     payload = {
                         "job_id": job_id,
@@ -4320,7 +2945,7 @@ def _run_fuzz_job(
                         "run_unlimited_round_budget_sec": int(
                             control_ctx.get("run_timeout_budget_sec_override") or unlimited_round_limit_value
                         ),
-                        "analysis_companion_url": ((companion_url or None) if companion_mcp_ready else None),
+                        "analysis_companion_url": None if not companion_mcp_ready else "",
                         "analysis_companion_ready": bool(companion_mcp_ready),
                         "result_path": str(result_path),
                         "error_path": str(error_path),
@@ -4335,170 +2960,34 @@ def _run_fuzz_job(
                     effective_round_budget = int(
                         control_ctx.get("run_timeout_budget_sec_override") or unlimited_round_limit_value
                     )
-                    wait_timeout = _k8s_stage_wait_timeout_sec(
-                        stage=stage,
-                        total_time_budget_sec=total_time_budget_value,
-                        run_time_budget_sec=run_time_budget_value,
-                        run_unlimited_round_budget_sec=effective_round_budget,
-                        run_fuzzer_count=run_fuzzer_count,
-                        run_parallelism=run_parallelism,
-                    )
-                    wait_override_key = f"{stage}_timeout_wait_sec_override"
-                    try:
-                        wait_override_sec = int(control_ctx.get(wait_override_key) or 0)
-                    except Exception:
-                        wait_override_sec = 0
-                    if wait_override_sec > 0:
-                        wait_timeout = max(wait_timeout, wait_override_sec)
+                    wait_timeout = max(300, total_time_budget_value + 180)
                     stage_result: object
                     stage_node_name: str = ""
                     stage_failed = False
                     stage_fail_error = ""
                     stage_fail_reason = ""
                     try:
-                        if mode == "docker":
-                            stage_result, stage_node_name = _execute_docker_stage(
-                                job_id=job_id,
-                                payload=payload,
-                                wait_timeout=wait_timeout,
-                            )
-                        else:
-                            stage_result, stage_node_name = _execute_k8s_job(
-                                job_id=job_id,
-                                job_name=job_name,
-                                payload=payload,
-                                result_path=result_path,
-                                error_path=error_path,
-                                wait_timeout=wait_timeout,
-                            )
-                    except _K8sJobFailure as e:
+                        stage_result, stage_node_name = _execute_docker_stage(
+                            job_id=job_id,
+                            payload=payload,
+                            wait_timeout=wait_timeout,
+                        )
+                    except Exception as e:
                         stage_failed = True
                         stage_fail_error = _redact_sensitive_text(str(e))
-                        failure_doc = dict(e.result or {})
-                        stage_fail_reason = str(failure_doc.get("error_code") or "").strip() or "k8s_job_failed"
-                        oom_retry_count = int(control_ctx.get("run_oom_retry_count") or 0)
-                        if stage == "run" and stage_fail_reason == "oom_killed" and oom_retry_count < 1:
-                            rss_raw = str(control_ctx.get("run_rss_limit_mb_override") or "").strip()
-                            if not rss_raw:
-                                rss_raw = (os.environ.get("SHERPA_RUN_RSS_LIMIT_MB") or "").strip()
-                            try:
-                                base_rss = int(rss_raw) if rss_raw else 131072
-                            except Exception:
-                                base_rss = 131072
-                            retry_rss = max(2048, int(base_rss * 0.75))
-                            if mode == "k8s_job":
-                                # Keep libFuzzer rss below pod cgroup limit to avoid repeated OOMKilled loops.
-                                pod_limit_mb = _k8s_worker_memory_limit_mb()
-                                if pod_limit_mb > 0:
-                                    capped_rss = max(2048, int(pod_limit_mb * 0.8))
-                                    retry_rss = min(retry_rss, capped_rss)
-                            control_ctx["run_oom_retry_count"] = str(oom_retry_count + 1)
-                            control_ctx["run_rss_limit_mb_override"] = str(retry_rss)
-                            control_ctx["run_parallel_fuzzers_override"] = "1"
-                            stage_result = {
-                                "message": "run stage oom_killed; retrying run once with reduced rss/parallel",
-                                "repo_root": current_repo_root,
-                                "workflow_last_step": stage,
-                                "workflow_recommended_next": "run",
-                                "restart_to_plan": False,
-                                "run_oom_retry_count": control_ctx["run_oom_retry_count"],
-                                "run_rss_limit_mb_override": control_ctx["run_rss_limit_mb_override"],
-                                "run_parallel_fuzzers_override": control_ctx["run_parallel_fuzzers_override"],
-                            }
-                            stage_failed = False
-                            stage_fail_reason = ""
-                            stage_fail_error = ""
-                        else:
-                            stage_result = {
-                                "message": f"stage {stage} failed in k8s worker; restarting from plan",
-                                "repo_root": current_repo_root,
-                                "workflow_last_step": stage,
-                                "workflow_recommended_next": "plan",
-                                "restart_to_plan": True,
-                                "restart_to_plan_reason": stage_fail_reason,
-                                "restart_to_plan_stage": stage,
-                                "restart_to_plan_error_text": stage_fail_error,
-                                "restart_to_plan_report_path": "",
-                                "error": stage_fail_error,
-                            }
-                    except Exception as e:
-                        is_k8s_timeout = mode == "k8s_job" and "k8s_job_timeout" in str(e)
-                        timeout_retry_key = f"{stage}_timeout_retry_count"
-                        timeout_retry_count = int(control_ctx.get(timeout_retry_key) or 0)
-                        try:
-                            max_timeout_retries = int(os.environ.get("SHERPA_K8S_TIMEOUT_MAX_RETRIES", "0"))
-                            if max_timeout_retries <= 0:
-                                max_timeout_retries = int(os.environ.get("SHERPA_RUN_TIMEOUT_MAX_RETRIES", "3"))
-                        except Exception:
-                            max_timeout_retries = 3
-                        if stage in ("run", "build") and is_k8s_timeout and timeout_retry_count < max_timeout_retries:
-                            current_wait = max(300, wait_timeout)
-                            try:
-                                current_wait = max(
-                                    current_wait, int(control_ctx.get(wait_override_key) or current_wait)
-                                )
-                            except Exception:
-                                pass
-                            extended_wait = int(current_wait * 1.5)
-                            control_ctx[timeout_retry_key] = str(timeout_retry_count + 1)
-                            control_ctx[wait_override_key] = str(extended_wait)
-                            if stage == "run":
-                                control_ctx["run_timeout_budget_sec_override"] = str(
-                                    int(
-                                        int(control_ctx.get("run_timeout_budget_sec_override") or unlimited_round_limit_value or 7200)
-                                        * 1.5
-                                    )
-                                )
-                            logger.info(
-                                f"[job {job_id}] {stage} stage k8s_job_timeout; "
-                                f"retrying with extended timeout "
-                                f"(retry {timeout_retry_count + 1}, "
-                                f"wait {current_wait}s -> {extended_wait}s)"
-                            )
-                            stage_result = {
-                                "message": (
-                                    f"{stage} stage k8s_job_timeout; retrying with extended timeout "
-                                    f"(retry {timeout_retry_count + 1}, "
-                                    f"wait {current_wait}s -> {extended_wait}s)"
-                                ),
-                                "repo_root": current_repo_root,
-                                "workflow_last_step": stage,
-                                "workflow_recommended_next": stage,
-                                "restart_to_plan": False,
-                                timeout_retry_key: control_ctx[timeout_retry_key],
-                                wait_override_key: control_ctx[wait_override_key],
-                            }
-                            if stage == "run":
-                                stage_result["run_timeout_budget_sec_override"] = control_ctx.get(
-                                    "run_timeout_budget_sec_override", ""
-                                )
-                            stage_failed = False
-                            stage_fail_reason = ""
-                            stage_fail_error = ""
-                        else:
-                            stage_failed = True
-                            stage_fail_error = _redact_sensitive_text(str(e))
-                            if is_k8s_timeout:
-                                stage_fail_reason = "k8s_job_timeout"
-                                logger.info(
-                                    f"[job {job_id}] {stage} stage k8s_job_timeout; "
-                                    f"max retries exhausted ({timeout_retry_count}/{max_timeout_retries}) "
-                                    f"-> fallback to plan"
-                                )
-                            else:
-                                stage_fail_reason = "stage_dispatch_exception"
-                            stage_result = {
-                                "message": f"stage {stage} dispatch failed; restarting from plan",
-                                "repo_root": current_repo_root,
-                                "workflow_last_step": stage,
-                                "workflow_recommended_next": "plan",
-                                "restart_to_plan": True,
-                                "restart_to_plan_reason": stage_fail_reason,
-                                "restart_to_plan_stage": stage,
-                                "restart_to_plan_error_text": stage_fail_error,
-                                "restart_to_plan_report_path": "",
-                                "error": stage_fail_error,
-                            }
+                        stage_fail_reason = "stage_dispatch_exception"
+                        stage_result = {
+                            "message": f"stage {stage} dispatch failed; restarting from plan",
+                            "repo_root": current_repo_root,
+                            "workflow_last_step": stage,
+                            "workflow_recommended_next": "plan",
+                            "restart_to_plan": True,
+                            "restart_to_plan_reason": stage_fail_reason,
+                            "restart_to_plan_stage": stage,
+                            "restart_to_plan_error_text": stage_fail_error,
+                            "restart_to_plan_report_path": "",
+                            "error": stage_fail_error,
+                        }
                     if stage_node_name:
                         if current_node_name and stage_node_name != current_node_name:
                             logger.info(
@@ -4560,19 +3049,11 @@ def _run_fuzz_job(
                                 "repo_root": current_repo_root,
                             }
                         )
-                    if mode == "k8s_job":
-                        _job_update(
-                            job_id,
-                            workflow_last_step=stage,
-                            workflow_active_step="",
-                            k8s_phase=(f"{stage}:Succeeded" if not stage_failed else f"{stage}:Failed->Plan"),
-                        )
-                    else:
-                        _job_update(
-                            job_id,
-                            workflow_last_step=stage,
-                            workflow_active_step="",
-                        )
+                    _job_update(
+                        job_id,
+                        workflow_last_step=stage,
+                        workflow_active_step="",
+                    )
                     last_result = stage_result
                     if stage_failed:
                         logger.info(
@@ -4593,17 +3074,15 @@ def _run_fuzz_job(
                 res = dict(last_result) if isinstance(last_result, dict) else {"message": str(last_result or "")}
                 res["stage_results"] = stage_results
                 res["stage_job_names"] = stage_job_names
-                logger.info(f"[job {job_id}] staged k8s workflow finished ({len(stage_results)} stages)")
+                logger.info(f"[job {job_id}] staged workflow finished ({len(stage_results)} stages)")
         except (
             RuntimeError,
             ValueError,
             OSError,
             subprocess.SubprocessError,
             json.JSONDecodeError,
-            _K8sJobFailure,
-            K8sJobError,
         ) as fuzz_err:
-            logger.info(f"[job {job_id}] k8s worker failed: {fuzz_err}")
+            logger.info(f"[job {job_id}] worker failed: {fuzz_err}")
             import traceback
             traceback.print_exc()
             raise
@@ -4663,8 +3142,6 @@ def _run_fuzz_job(
         OSError,
         subprocess.SubprocessError,
         json.JSONDecodeError,
-        _K8sJobFailure,
-        K8sJobError,
     ) as e:
         if _is_cancel_requested(job_id):
             fail_status = "error"
@@ -4673,8 +3150,6 @@ def _run_fuzz_job(
             fail_status = "resume_failed" if resumed else "error"
             err_text = _redact_sensitive_text(str(e))
         fail_result = None
-        if isinstance(e, _K8sJobFailure):
-            fail_result = dict(e.result or {})
         if isinstance(err_text, str) and ":" in err_text:
             reason = err_text.split(":", 1)[0].strip()
             if fail_result is None and reason.startswith("run_"):
@@ -4693,23 +3168,12 @@ def _run_fuzz_job(
                 logger.remove(log_sink_id)
             except Exception:
                 pass
-        try:
-            if mode == "k8s_job" and (companion_pod or companion_service):
-                _k8s_stop_analysis_companion(companion_pod, companion_service)
-                logger.info(
-                    f"[job {job_id}] analysis companion stopped pod={companion_pod or '-'} "
-                    f"service={companion_service or '-'}"
-                )
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
-            logger.info(f"[job {job_id}] analysis companion stop failed: {e}")
-            _job_update(job_id, analysis_companion_error=str(e))
-        finally:
-            _job_update(
-                job_id,
-                analysis_companion_active=False,
-                analysis_companion_ready=False,
-                analysis_companion_stopped_at=time.time(),
-            )
+        _job_update(
+            job_id,
+            analysis_companion_active=False,
+            analysis_companion_ready=False,
+            analysis_companion_stopped_at=time.time(),
+        )
         _ACTIVE_JOB_STDOUT_TEE.reset(out_token)
         _ACTIVE_JOB_STDERR_TEE.reset(err_token)
         try:
@@ -4874,19 +3338,6 @@ def _stop_fuzz_job(job_id: str, *, reason: str, trigger: str) -> dict[str, objec
     future_cancelled = _cancel_job_future(job_id)
     repo_root = str(snap.get("workflow_repo_root") or snap.get("resume_repo_root") or "").strip()
     killed_containers = _stop_runtime_containers_for_repo(repo_root) if repo_root else []
-    mode = _executor_mode()
-    if mode == "k8s_job":
-        k8s_job_name = str(snap.get("k8s_job_name") or "").strip()
-        raw_names = snap.get("k8s_job_names") or []
-        k8s_job_names = [str(x).strip() for x in raw_names if str(x).strip()] if isinstance(raw_names, list) else []
-        if k8s_job_name and k8s_job_name not in k8s_job_names:
-            k8s_job_names.append(k8s_job_name)
-        for name in k8s_job_names:
-            _k8s_delete_job(name)
-    else:
-        k8s_job_name = ""
-        k8s_job_names = []
-
     if status not in {"success", "resumed", "error", "resume_failed"}:
         _job_update(
             job_id,
@@ -4904,8 +3355,6 @@ def _stop_fuzz_job(job_id: str, *, reason: str, trigger: str) -> dict[str, objec
         "status": str(current.get("status") or ""),
         "future_cancelled": bool(future_cancelled),
         "killed_containers": killed_containers,
-        "k8s_job_name": (k8s_job_name or None),
-        "k8s_job_names": k8s_job_names,
         "repo_root": repo_root or None,
     }
 
@@ -5033,10 +3482,6 @@ async def task_api(request: task_model = Body(...)):
                     if _is_cancel_requested(job_id):
                         raise RuntimeError(cancel_error)
                     should_build_images = request.build_images
-                    if should_build_images:
-                        if _executor_mode() == "k8s_job":
-                            logger.info("[task] skip prebuild images in k8s native runtime mode")
-                            should_build_images = False
                     if should_build_images:
                         # Only build if any job uses Docker (explicit or default config).
                         use_docker_jobs = any(
