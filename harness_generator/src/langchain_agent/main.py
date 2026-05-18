@@ -1592,18 +1592,22 @@ def _execute_docker_stage(
     Calls fuzz_logic() in-process with stage-scoped parameters.
     Returns (result_dict, node_name).
     """
+    def _int_param(key: str, default: int) -> int:
+        v = payload.get(key)
+        return int(v) if v is not None else default
+
     repo_url = str(payload.get("repo_url") or "").strip()
     if not repo_url:
         raise RuntimeError("repo_url is required for docker stage execution")
 
     result = fuzz_logic(
         repo_url=repo_url,
-        max_len=int(payload.get("max_len") or 0),
-        time_budget=int(payload.get("time_budget") or 900),
-        run_time_budget=int(payload.get("run_time_budget") or 900),
-        coverage_loop_max_rounds=int(payload.get("coverage_loop_max_rounds") or 0),
-        max_fix_rounds=int(payload.get("max_fix_rounds") or 0),
-        same_error_max_retries=int(payload.get("same_error_max_retries") or 0),
+        max_len=_int_param("max_len", 0),
+        time_budget=_int_param("time_budget", 900),
+        run_time_budget=_int_param("run_time_budget", 900),
+        coverage_loop_max_rounds=_int_param("coverage_loop_max_rounds", 0),
+        max_fix_rounds=_int_param("max_fix_rounds", 0),
+        same_error_max_retries=_int_param("same_error_max_retries", 0),
         email=(str(payload.get("email") or "").strip() or None),
         docker_image=(str(payload.get("docker_image") or "").strip() or None),
         ai_key_path=(Path(str(payload.get("ai_key_path") or "")).expanduser() if payload.get("ai_key_path") else None),
