@@ -4099,6 +4099,25 @@ def _run_fuzz_job(
                     max_stage_dispatches = 0
                 dispatch_count = 0
                 companion_mcp_ready = False
+                if mode == "docker":
+                    try:
+                        from promefuzz_companion import _run_once as _companion_run_once
+                        companion_root = (Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")) / "_jobs" / job_id / "promefuzz").resolve()
+                        companion_root.mkdir(parents=True, exist_ok=True)
+                        companion_status = _companion_run_once(
+                            job_id=job_id,
+                            output_root=Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")),
+                            companion_root=companion_root,
+                        )
+                        companion_mcp_ready = bool(companion_status.get("mcp_ready") or companion_status.get("state") == "ready")
+                        logger.info(
+                            f"[job {job_id}] companion in-process init: "
+                            f"state={companion_status.get('state', '-')} "
+                            f"backend={companion_status.get('analysis_backend', '-')}"
+                        )
+                    except Exception as e:
+                        logger.info(f"[job {job_id}] companion in-process init failed (continuing): {e}")
+                        companion_mcp_ready = False
                 if mode == "k8s_job" and _k8s_analysis_companion_enabled():
                     try:
                         companion_pod, companion_service, companion_url = _k8s_start_analysis_companion(job_id)
