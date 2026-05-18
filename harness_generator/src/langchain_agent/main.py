@@ -407,13 +407,15 @@ def _docker_cli(args: list[str], *, timeout: int = 20) -> tuple[int, str, str]:
         return 1, "", str(e)
 
 
+_SUPPORTED_EXECUTOR_MODES = {"k8s_job", "docker"}
+
 def _executor_mode() -> str:
-    mode = (os.environ.get("SHERPA_EXECUTOR_MODE", "k8s_job") or "").strip().lower()
-    if mode and mode != "k8s_job":
+    mode = (os.environ.get("SHERPA_EXECUTOR_MODE", "docker") or "").strip().lower()
+    if mode and mode not in _SUPPORTED_EXECUTOR_MODES:
         raise RuntimeError(
-            f"unsupported executor mode: {mode}. Only 'k8s_job' is supported."
+            f"unsupported executor mode: {mode}. Supported: {', '.join(sorted(_SUPPORTED_EXECUTOR_MODES))}"
         )
-    return "k8s_job"
+    return mode
 
 
 def _k8s_enabled() -> bool:
