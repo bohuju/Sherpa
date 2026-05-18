@@ -144,7 +144,7 @@ def test_run_streaming_combined_redacts_output(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_opencode_build_cmd_returns_simple_argv(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("SHERPA_EXECUTOR_MODE", "k8s_job")
+    monkeypatch.setenv("SHERPA_EXECUTOR_MODE", "docker")
     assert ch._build_opencode_cmd("opencode", ["run", "prompt"], Path("/tmp/repo"), {}) == [
         "opencode",
         "run",

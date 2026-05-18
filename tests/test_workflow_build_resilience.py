@@ -1728,7 +1728,7 @@ def test_fix_build_rule_c_compiler_for_cpp_source_mismatch(tmp_path: Path, monke
 
 def test_collect_analysis_companion_context_includes_status_summary(tmp_path: Path, monkeypatch):
     job_id = "job-analysis-1"
-    companion_root = tmp_path / "_k8s_jobs" / job_id / "promefuzz"
+    companion_root = tmp_path / "_jobs" / job_id / "promefuzz"
     companion_root.mkdir(parents=True, exist_ok=True)
     (companion_root / "status.json").write_text(
         json.dumps(

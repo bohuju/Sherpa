@@ -65,7 +65,7 @@ def test_plan_and_schema_fix_contracts_keep_target_semantics() -> None:
     assert "`analysis` stage" in analysis or "dedicated `analysis` stage" in analysis
     assert "fuzz/analysis_context.json" in analysis
     assert "MCP tools from task-scoped PromeFuzz companion" in analysis
-    assert "/shared/output/_k8s_jobs/<job-id>/promefuzz/" in analysis
+    assert "/shared/output/_jobs/<job-id>/promefuzz/" in analysis
     assert "LLVMFuzzerTestOneInput" in plan
     assert "`api` must describe an API identifier" in plan
     assert "fuzz/execution_plan.json" in plan

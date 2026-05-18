@@ -117,7 +117,7 @@ def test_auto_resume_recoverable_task_resumes_child(monkeypatch, tmp_path: Path)
     monkeypatch.setattr(web_main, "fuzz_logic", lambda *args, **kwargs: "ok")
     monkeypatch.setattr(
         web_main,
-        "_execute_k8s_job",
+        "_execute_docker_stage",
         lambda **kwargs: ({"ok": True, "repo_root": str(tmp_path)}, "node-test"),
     )
 
