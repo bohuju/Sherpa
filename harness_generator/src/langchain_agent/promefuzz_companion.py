@@ -134,7 +134,7 @@ def _resolve_repo_root(job_id: str, output_root: Path) -> str:
     if hint and Path(hint).is_dir():
         return hint
 
-    job_root = output_root / "_k8s_jobs" / job_id
+    job_root = output_root / "_jobs" / job_id
     if not job_root.is_dir():
         return ""
     stage_files = sorted(job_root.glob("stage-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -602,7 +602,7 @@ def main() -> int:
         return 2
 
     output_root = Path(str(os.environ.get("SHERPA_OUTPUT_DIR") or "/shared/output")).expanduser()
-    companion_root = (output_root / "_k8s_jobs" / job_id / "promefuzz").resolve()
+    companion_root = (output_root / "_jobs" / job_id / "promefuzz").resolve()
     companion_root.mkdir(parents=True, exist_ok=True)
 
     poll_sec = _env_int("SHERPA_PROMEFUZZ_POLL_SEC", 30, min_value=5, max_value=600)

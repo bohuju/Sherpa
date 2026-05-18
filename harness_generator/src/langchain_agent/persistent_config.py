@@ -865,7 +865,7 @@ def write_opencode_env_file(cfg: WebPersistentConfig) -> None:
 
 def as_public_dict(cfg: WebPersistentConfig) -> dict[str, Any]:
     data = cfg.model_dump()
-    # Native runtime baseline for k8s mode: keep Docker fields for backward
+    # Native runtime baseline: keep Docker fields for backward
     # compatibility, but always expose them as disabled to avoid UI confusion.
     data["fuzz_use_docker"] = False
     data["fuzz_docker_image"] = ""

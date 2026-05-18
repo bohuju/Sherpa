@@ -4035,30 +4035,6 @@ def _default_run_rss_limit_mb() -> int:
     except Exception:
         pass
 
-    def _parse_k8s_mem_mb(text: str) -> int:
-        src = str(text or "").strip().lower()
-        if not src:
-            return 0
-        m = re.fullmatch(r"([0-9]+)([a-z]+)?", src)
-        if not m:
-            return 0
-        val = int(m.group(1) or 0)
-        unit = str(m.group(2) or "")
-        if unit in {"gi", "g"}:
-            return val * 1024
-        if unit in {"mi", "m"}:
-            return val
-        if unit in {"ki", "k"}:
-            return max(1, val // 1024)
-        if unit in {"ti", "t"}:
-            return val * 1024 * 1024
-        if unit == "":
-            return max(1, val // (1024 * 1024))
-        return 0
-
-    limit_mb = _parse_k8s_mem_mb(os.environ.get("SHERPA_K8S_JOB_MEMORY_LIMIT", ""))
-    if limit_mb > 0:
-        return max(256, int(limit_mb * 0.8))
     return 131072
 
 
@@ -4639,7 +4615,7 @@ def _collect_analysis_companion_context() -> tuple[dict[str, Any], str]:
     job_id = str(os.environ.get("SHERPA_JOB_ID") or "").strip()
     base_output = Path(os.environ.get("SHERPA_OUTPUT_DIR", "/shared/output")).expanduser()
     companion_root = (
-        (base_output / "_k8s_jobs" / job_id / "promefuzz").resolve()
+        (base_output / "_jobs" / job_id / "promefuzz").resolve()
         if job_id
         else None
     )
@@ -5008,8 +4984,7 @@ class FuzzWorkflowInput:
 
 
 def _analysis_companion_enabled() -> bool:
-    raw = str(os.environ.get("SHERPA_K8S_ANALYSIS_COMPANION_ENABLED", "1") or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    return False
 
 
 def _promefuzz_mcp_root_exists() -> bool:
@@ -5242,9 +5217,8 @@ def _node_init(state: FuzzWorkflowState) -> FuzzWorkflowRuntimeState:
         },
     )
 
-    # Restore crash context from previous run stage when crash recovery is resumed
-    # as a separate k8s stage job. Without this, init resets crash state and
-    # re-build/re-run would be incorrectly skipped.
+    # Restore crash context from previous run stage when crash recovery is resumed.
+    # Without this, init resets crash state and re-build/re-run would be incorrectly skipped.
     if resume_step in {
         "analysis",
         "plan",
@@ -13064,7 +13038,7 @@ def run_fuzz_workflow(inp: FuzzWorkflowInput) -> dict[str, Any]:
     max_steps = 0 if max_steps_env <= 0 else max(3, max_steps_env)
     wf = build_fuzz_workflow().compile()
     # Keep persisted contexts as defaults, but ensure current stage dispatch
-    # parameters from k8s payload always take precedence.
+    # parameters from the invocation payload always take precedence.
     invoke_payload: dict[str, Any] = {
         **control_state,
         **workflow_state,
