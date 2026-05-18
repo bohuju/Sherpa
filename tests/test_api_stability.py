@@ -151,12 +151,12 @@ def test_redact_sensitive_text_masks_env_and_bearer(monkeypatch: pytest.MonkeyPa
     assert "Authorization: Bearer ***" in out
 
 
-def test_executor_mode_defaults_to_k8s_job(monkeypatch: pytest.MonkeyPatch):
+def test_executor_mode_defaults_to_docker(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("SHERPA_EXECUTOR_MODE", raising=False)
-    assert web_main._executor_mode() == "k8s_job"
+    assert web_main._executor_mode() == "docker"
 
 
-def test_executor_mode_rejects_non_k8s(monkeypatch: pytest.MonkeyPatch):
+def test_executor_mode_rejects_unsupported(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SHERPA_EXECUTOR_MODE", "local_thread")
     with pytest.raises(RuntimeError):
         web_main._executor_mode()
