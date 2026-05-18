@@ -1581,6 +1581,42 @@ def _execute_k8s_job(
     return doc.get("result"), stage_node_name
 
 
+def _execute_docker_stage(
+    *,
+    job_id: str,
+    payload: dict[str, object],
+    wait_timeout: int,
+) -> tuple[object, str]:
+    """Run a single workflow stage directly (Docker executor mode).
+
+    Calls fuzz_logic() in-process with stage-scoped parameters.
+    Returns (result_dict, node_name).
+    """
+    repo_url = str(payload.get("repo_url") or "").strip()
+    if not repo_url:
+        raise RuntimeError("repo_url is required for docker stage execution")
+
+    result = fuzz_logic(
+        repo_url=repo_url,
+        max_len=int(payload.get("max_len") or 0),
+        time_budget=int(payload.get("time_budget") or 900),
+        run_time_budget=int(payload.get("run_time_budget") or 900),
+        coverage_loop_max_rounds=int(payload.get("coverage_loop_max_rounds") or 0),
+        max_fix_rounds=int(payload.get("max_fix_rounds") or 0),
+        same_error_max_retries=int(payload.get("same_error_max_retries") or 0),
+        email=(str(payload.get("email") or "").strip() or None),
+        docker_image=(str(payload.get("docker_image") or "").strip() or None),
+        ai_key_path=(Path(str(payload.get("ai_key_path") or "")).expanduser() if payload.get("ai_key_path") else None),
+        oss_fuzz_dir=(str(payload.get("oss_fuzz_dir") or "").strip() or None),
+        model=(str(payload.get("model") or "").strip() or None),
+        resume_from_step=(str(payload.get("resume_from_step") or "").strip() or None),
+        resume_repo_root=(str(payload.get("resume_repo_root") or "").strip() or None),
+        stop_after_step=(str(payload.get("stop_after_step") or "").strip() or None),
+        context_dir=(str(payload.get("context_dir") or "").strip() or None),
+    )
+    return result, ""
+
+
 def _k8s_stage_wait_timeout_sec(
     *,
     stage: str,
@@ -4117,7 +4153,8 @@ def _run_fuzz_job(
                     if _is_cancel_requested(job_id):
                         raise RuntimeError(cancel_error)
                     if (
-                        stage == "plan"
+                        mode == "k8s_job"
+                        and stage == "plan"
                         and companion_pod
                         and _k8s_analysis_require_rag_ready()
                     ):
@@ -4180,12 +4217,19 @@ def _run_fuzz_job(
                                 "result": stage_result,
                             }
                         )
-                        _job_update(
-                            job_id,
-                            workflow_last_step=stage,
-                            workflow_active_step="",
-                            k8s_phase="analysis:Reused",
-                        )
+                        if mode == "k8s_job":
+                            _job_update(
+                                job_id,
+                                workflow_last_step=stage,
+                                workflow_active_step="",
+                                k8s_phase="analysis:Reused",
+                            )
+                        else:
+                            _job_update(
+                                job_id,
+                                workflow_last_step=stage,
+                                workflow_active_step="",
+                            )
                         logger.info(
                             f"[job {job_id}] stage {stage} reused existing analysis context: "
                             f"{reusable_path or '(unknown path)'}"
@@ -4195,32 +4239,43 @@ def _run_fuzz_job(
                         continue
                     if current_repo_root:
                         context_dir = str(context_dir_for_repo_root(current_repo_root) or context_dir).strip()
-                    job_name = _k8s_job_name(job_id, resumed=resumed, stage=stage, seq=idx)
-                    result_path, error_path = _k8s_result_paths(job_id, stage=stage, seq=idx)
-                    stage_job_names.append(job_name)
-                    _job_update(
-                        job_id,
-                        k8s_job_name=job_name,
-                        k8s_job_names=stage_job_names,
-                        k8s_result_path=str(result_path),
-                        k8s_error_path=str(error_path),
-                        k8s_phase=f"{stage}:Submitting",
-                        workflow_active_step=stage,
-                    )
-                    can_pin_node = False
-                    if current_node_name:
-                        can_pin_node, node_check_reason = _k8s_node_can_run_job(current_node_name)
-                        if not can_pin_node:
-                            logger.info(
-                                f"[job {job_id}] stage {stage} skip node pinning ({current_node_name}): {node_check_reason}"
-                            )
-                        else:
-                            if node_check_reason in {"node_ready", "node_ready_no_metrics"}:
-                                logger.info(f"[job {job_id}] stage {stage} node pinning on {current_node_name}")
-                            else:
+                    if mode == "k8s_job":
+                        job_name = _k8s_job_name(job_id, resumed=resumed, stage=stage, seq=idx)
+                        result_path, error_path = _k8s_result_paths(job_id, stage=stage, seq=idx)
+                        stage_job_names.append(job_name)
+                        _job_update(
+                            job_id,
+                            k8s_job_name=job_name,
+                            k8s_job_names=stage_job_names,
+                            k8s_result_path=str(result_path),
+                            k8s_error_path=str(error_path),
+                            k8s_phase=f"{stage}:Submitting",
+                            workflow_active_step=stage,
+                        )
+                        can_pin_node = False
+                        if current_node_name:
+                            can_pin_node, node_check_reason = _k8s_node_can_run_job(current_node_name)
+                            if not can_pin_node:
                                 logger.info(
-                                    f"[job {job_id}] stage {stage} node pinning on {current_node_name}: {node_check_reason}"
+                                    f"[job {job_id}] stage {stage} skip node pinning ({current_node_name}): {node_check_reason}"
                                 )
+                            else:
+                                if node_check_reason in {"node_ready", "node_ready_no_metrics"}:
+                                    logger.info(f"[job {job_id}] stage {stage} node pinning on {current_node_name}")
+                                else:
+                                    logger.info(
+                                        f"[job {job_id}] stage {stage} node pinning on {current_node_name}: {node_check_reason}"
+                                    )
+                    else:
+                        job_name = f"docker-{job_id}-{stage}-{idx}"
+                        result_path = _JOB_LOGS_DIR / job_id / f"stage-{stage}.json"
+                        error_path = _JOB_LOGS_DIR / job_id / f"stage-{stage}-error.txt"
+                        stage_job_names.append(job_name)
+                        _job_update(
+                            job_id,
+                            workflow_active_step=stage,
+                        )
+                        can_pin_node = False
 
                     payload = {
                         "job_id": job_id,
@@ -4278,14 +4333,21 @@ def _run_fuzz_job(
                     stage_fail_error = ""
                     stage_fail_reason = ""
                     try:
-                        stage_result, stage_node_name = _execute_k8s_job(
-                            job_id=job_id,
-                            job_name=job_name,
-                            payload=payload,
-                            result_path=result_path,
-                            error_path=error_path,
-                            wait_timeout=wait_timeout,
-                        )
+                        if mode == "docker":
+                            stage_result, stage_node_name = _execute_docker_stage(
+                                job_id=job_id,
+                                payload=payload,
+                                wait_timeout=wait_timeout,
+                            )
+                        else:
+                            stage_result, stage_node_name = _execute_k8s_job(
+                                job_id=job_id,
+                                job_name=job_name,
+                                payload=payload,
+                                result_path=result_path,
+                                error_path=error_path,
+                                wait_timeout=wait_timeout,
+                            )
                     except _K8sJobFailure as e:
                         stage_failed = True
                         stage_fail_error = _redact_sensitive_text(str(e))
@@ -4301,11 +4363,12 @@ def _run_fuzz_job(
                             except Exception:
                                 base_rss = 131072
                             retry_rss = max(2048, int(base_rss * 0.75))
-                            # Keep libFuzzer rss below pod cgroup limit to avoid repeated OOMKilled loops.
-                            pod_limit_mb = _k8s_worker_memory_limit_mb()
-                            if pod_limit_mb > 0:
-                                capped_rss = max(2048, int(pod_limit_mb * 0.8))
-                                retry_rss = min(retry_rss, capped_rss)
+                            if mode == "k8s_job":
+                                # Keep libFuzzer rss below pod cgroup limit to avoid repeated OOMKilled loops.
+                                pod_limit_mb = _k8s_worker_memory_limit_mb()
+                                if pod_limit_mb > 0:
+                                    capped_rss = max(2048, int(pod_limit_mb * 0.8))
+                                    retry_rss = min(retry_rss, capped_rss)
                             control_ctx["run_oom_retry_count"] = str(oom_retry_count + 1)
                             control_ctx["run_rss_limit_mb_override"] = str(retry_rss)
                             control_ctx["run_parallel_fuzzers_override"] = "1"
@@ -4336,7 +4399,7 @@ def _run_fuzz_job(
                                 "error": stage_fail_error,
                             }
                     except Exception as e:
-                        is_k8s_timeout = "k8s_job_timeout" in str(e)
+                        is_k8s_timeout = mode == "k8s_job" and "k8s_job_timeout" in str(e)
                         timeout_retry_key = f"{stage}_timeout_retry_count"
                         timeout_retry_count = int(control_ctx.get(timeout_retry_key) or 0)
                         try:
@@ -4474,12 +4537,19 @@ def _run_fuzz_job(
                                 "repo_root": current_repo_root,
                             }
                         )
-                    _job_update(
-                        job_id,
-                        workflow_last_step=stage,
-                        workflow_active_step="",
-                        k8s_phase=(f"{stage}:Succeeded" if not stage_failed else f"{stage}:Failed->Plan"),
-                    )
+                    if mode == "k8s_job":
+                        _job_update(
+                            job_id,
+                            workflow_last_step=stage,
+                            workflow_active_step="",
+                            k8s_phase=(f"{stage}:Succeeded" if not stage_failed else f"{stage}:Failed->Plan"),
+                        )
+                    else:
+                        _job_update(
+                            job_id,
+                            workflow_last_step=stage,
+                            workflow_active_step="",
+                        )
                     last_result = stage_result
                     if stage_failed:
                         logger.info(
@@ -4601,7 +4671,7 @@ def _run_fuzz_job(
             except Exception:
                 pass
         try:
-            if companion_pod or companion_service:
+            if mode == "k8s_job" and (companion_pod or companion_service):
                 _k8s_stop_analysis_companion(companion_pod, companion_service)
                 logger.info(
                     f"[job {job_id}] analysis companion stopped pod={companion_pod or '-'} "
@@ -4781,13 +4851,18 @@ def _stop_fuzz_job(job_id: str, *, reason: str, trigger: str) -> dict[str, objec
     future_cancelled = _cancel_job_future(job_id)
     repo_root = str(snap.get("workflow_repo_root") or snap.get("resume_repo_root") or "").strip()
     killed_containers = _stop_runtime_containers_for_repo(repo_root) if repo_root else []
-    k8s_job_name = str(snap.get("k8s_job_name") or "").strip()
-    raw_names = snap.get("k8s_job_names") or []
-    k8s_job_names = [str(x).strip() for x in raw_names if str(x).strip()] if isinstance(raw_names, list) else []
-    if k8s_job_name and k8s_job_name not in k8s_job_names:
-        k8s_job_names.append(k8s_job_name)
-    for name in k8s_job_names:
-        _k8s_delete_job(name)
+    mode = _executor_mode()
+    if mode == "k8s_job":
+        k8s_job_name = str(snap.get("k8s_job_name") or "").strip()
+        raw_names = snap.get("k8s_job_names") or []
+        k8s_job_names = [str(x).strip() for x in raw_names if str(x).strip()] if isinstance(raw_names, list) else []
+        if k8s_job_name and k8s_job_name not in k8s_job_names:
+            k8s_job_names.append(k8s_job_name)
+        for name in k8s_job_names:
+            _k8s_delete_job(name)
+    else:
+        k8s_job_name = ""
+        k8s_job_names = []
 
     if status not in {"success", "resumed", "error", "resume_failed"}:
         _job_update(
