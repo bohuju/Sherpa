@@ -24,7 +24,7 @@ RUN set -e; \
       sed -i -E "s#https?://security.debian.org/debian#${APT_SECURITY_MIRROR}#g" "$f"; \
     done
 
-# System deps (native k8s runtime baseline):
+# System deps:
 # - build toolchain for in-worker compile/run
 # - git/curl/ca-certificates helpers
 # - vim-common provides xxd (nice-to-have)
@@ -117,31 +117,6 @@ RUN set -e; \
     clang++ -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined /tmp/fuzz_smoke.cc -o /tmp/fuzz_smoke; \
     /tmp/fuzz_smoke -runs=1 || true; \
     rm -f /tmp/fuzz_smoke.cc /tmp/fuzz_smoke
-
-# Install kubectl for Kubernetes Job executor mode.
-# Prefer Debian package for reliability; fallback to CN mirror download with timeout/retry.
-ARG KUBECTL_VERSION="v1.30.5"
-ARG KUBECTL_MIRROR="https://mirrors.aliyun.com/kubernetes-new/core/stable"
-RUN set -e; \
-    if apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-       && apt-get install -y --no-install-recommends kubernetes-client; then \
-      kubectl version --client --output=yaml >/dev/null; \
-      rm -rf /var/lib/apt/lists/*; \
-      exit 0; \
-    fi; \
-    echo "[warn] apt kubernetes-client install failed, fallback to mirror binary"; \
-    rm -rf /var/lib/apt/lists/*; \
-    arch="$(dpkg --print-architecture)"; \
-    case "$arch" in \
-      amd64) karch="amd64" ;; \
-      arm64) karch="arm64" ;; \
-      *) echo "Unsupported architecture for kubectl: $arch" >&2; exit 1 ;; \
-    esac; \
-    curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 10 --max-time 180 \
-      -fsSL "${KUBECTL_MIRROR}/${KUBECTL_VERSION}/bin/linux/${karch}/kubectl" \
-      -o /usr/local/bin/kubectl; \
-    chmod +x /usr/local/bin/kubectl; \
-    kubectl version --client --output=yaml >/dev/null
 
 COPY docker/requirements.web.txt /app/docker/requirements.web.txt
 RUN python -m pip install -r /app/docker/requirements.web.txt
