@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import time
 from pathlib import Path
@@ -39,7 +40,10 @@ class _ImmediateExecutor:
 
 @pytest.fixture(autouse=True)
 def _isolate_runtime_state(monkeypatch, tmp_path: Path):
-    db_url = "postgresql://sherpa:sherpa@127.0.0.1:55432/sherpa"
+    db_url = os.environ.get(
+        "TEST_DATABASE_URL",
+        "postgresql://sherpa:sherpa@127.0.0.1:55432/sherpa",
+    )
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("SHERPA_WEB_AUTO_RESUME_ON_START", "0")
     monkeypatch.setenv("MINIMAX_API_KEY", "test-minimax-key")
@@ -69,7 +73,7 @@ def _isolate_runtime_state(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(web_main, "save_config", lambda cfg: None)
     monkeypatch.setattr(web_main, "apply_config_to_env", lambda cfg: None)
     monkeypatch.setattr(web_main, "_job_log_path", lambda job_id: tmp_path / f"{job_id}.log")
-    def _fake_execute_docker_stage(*, job_id, job_name, payload, result_path, error_path, wait_timeout):
+    def _fake_execute_docker_stage(*, job_id, payload, wait_timeout):
         return (
             web_main.fuzz_logic(
                 payload.get("repo_url"),

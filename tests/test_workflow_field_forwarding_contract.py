@@ -13,9 +13,6 @@ def test_stage_payload_includes_restart_and_runtime_override_fields() -> None:
         '"context_dir": (context_dir or None)',
         '"run_unlimited_round_budget_sec": int(',
         '"target_node_name": (current_node_name if can_pin_node else None)',
-        "control_ctx[\"run_oom_retry_count\"] = str(oom_retry_count + 1)",
-        "control_ctx[\"run_rss_limit_mb_override\"] = str(retry_rss)",
-        "control_ctx[\"run_parallel_fuzzers_override\"] = \"1\"",
     ]
     for marker in required:
         assert marker in text

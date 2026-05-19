@@ -79,7 +79,7 @@ docker compose --profile opencode build sherpa-opencode
 | `OPENAI_BASE_URL` | LLM base URL (default: DeepSeek API) |
 | `OPENAI_MODEL` / `OPENCODE_MODEL` | Model name (default: `deepseek-reasoner`) |
 | `SHERPA_CODEX_CLI` | CLI backend for code edits (default: `opencode`) |
-| `SHERPA_EXECUTOR_MODE` | Executor mode: `"docker"` (default, in-process) or `"k8s_job"` (legacy, requires kubectl) |
+| `SHERPA_EXECUTOR_MODE` | Executor mode: `"docker"` (default, in-process). `"k8s_job"` was removed. |
 | `DATABASE_URL` | Postgres connection string |
 | `SHERPA_OUTPUT_DIR` | Artifact output directory (default: `/shared/output`) |
 | `SHERPA_PARALLEL_FUZZERS` | Number of parallel fuzzers per run (default: 2) |

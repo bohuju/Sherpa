@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import main as web_main
 def test_api_cors_allows_any_origin_for_simple_and_preflight_requests(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv("DATABASE_URL", "postgresql://sherpa:sherpa@127.0.0.1:55432/sherpa")
+    monkeypatch.setenv("DATABASE_URL", os.environ.get("TEST_DATABASE_URL", "postgresql://sherpa:sherpa@127.0.0.1:55432/sherpa"))
     monkeypatch.setattr(web_main, "_init_job_store", lambda: None)
     with TestClient(web_main.app) as client:
         get_resp = client.get("/api/config", headers={"Origin": "http://example-frontend.local"})
