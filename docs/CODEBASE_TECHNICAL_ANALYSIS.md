@@ -24,8 +24,7 @@ flowchart LR
   API --> WF["workflow_graph.py"]
   WF --> GEN["fuzz_unharnessed_repo.py"]
   WF --> CH["codex_helper.py"]
-  API --> JOB["Kubernetes 阶段作业"]
-  JOB --> OUT["/shared/output"]
+  API --> OUT["/shared/output"]
 ```
 
 ### `harness_generator/src/langchain_agent/main.py`
@@ -194,8 +193,8 @@ flowchart TD
 
 阶段结果文件：
 
-- `/shared/output/_k8s_jobs/<job_id>/stage-*.json`
-- `/shared/output/_k8s_jobs/<job_id>/stage-*.error.txt`
+- `/shared/output/_jobs/<job_id>/stage-*.json`
+- `/shared/output/_jobs/<job_id>/stage-*.error.txt`
 
 ## 5. 种子与质量流水线
 

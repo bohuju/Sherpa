@@ -20,7 +20,7 @@ Use this skill in the dedicated `analysis` stage before `plan`.
   - code navigation: `list_definitions`, `read_definition`, `read_source`, `find_references`
   - preprocessor: `run_ast_preprocessor`, `extract_api_functions`, `build_library_callgraph`
   - semantic (if enabled): `init_knowledge_base`, `retrieve_documents`, `comprehend_*`
-- optional companion outputs under `/shared/output/_k8s_jobs/<job-id>/promefuzz/` as fallback
+- optional companion outputs under `/shared/output/_jobs/<job-id>/promefuzz/` as fallback
 - previous repair context from coordinator hint (if provided)
 
 ## Required inputs (additional)

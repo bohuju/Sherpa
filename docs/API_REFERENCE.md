@@ -158,7 +158,7 @@
 ```
 
 增强字段（父子任务都可能出现）：
-- 工作流与恢复：`k8s_phase`、`cancel_requested`、`workflow_active_step`、`workflow_last_step`、`recoverable`、`resume_attempts`、`resume_error_code`、`last_resume_reason` 等
+- 工作流与恢复：`cancel_requested`、`workflow_active_step`、`workflow_last_step`、`recoverable`、`resume_attempts`、`resume_error_code`、`last_resume_reason` 等
 - fuzz 指标：`fuzz_fuzzers`、`fuzz_max_cov`、`fuzz_max_ft`、`fuzz_total_execs_per_sec`、`fuzz_crash_found`、`fuzz_coverage_*`
 - analysis/target 诊断：`analysis_evidence_count`、`target_scoring_enabled`、`constraint_memory_count`、`fuzz_coverage_bottleneck_kind`
 - analysis companion：`analysis_companion_pod`、`analysis_companion_service`、`analysis_companion_url`、`analysis_companion_ready`、`analysis_companion_error`、`analysis_companion_last_error`、`analysis_companion_state`、`analysis_companion_backend`、`analysis_companion_rag_ok`、`analysis_companion_rag_knowledge_base_path`、`analysis_companion_rag_document_count`、`analysis_companion_rag_chunk_count`、`analysis_companion_embedding_provider`、`analysis_companion_embedding_model`、`analysis_companion_embedding_ok`、`analysis_companion_rag_degraded`、`analysis_companion_rag_degraded_reason`、`analysis_companion_semantic_query_count`、`analysis_companion_semantic_hit_count`、`analysis_companion_semantic_hit_rate`、`analysis_companion_cache_hit_rate`
@@ -314,8 +314,6 @@
   "telemetry": {
     "llm_token_usage": "2.4M / hr",
     "llm_token_status": "Active",
-    "k8s_pod_capacity": "68% CAP",
-    "k8s_pod_status": "Normal",
     "fastapi_gateway": "99.95% SLI",
     "fastapi_status": "UP",
     "agent_health_matrix": [1, 1, 0, 1],

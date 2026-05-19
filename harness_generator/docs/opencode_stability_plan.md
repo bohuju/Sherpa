@@ -28,12 +28,7 @@
 - `max_fix_rounds`
 - `same_error_max_retries`
 
-### 5. k8s 原生执行
-
-- `k8s_job` 路径下不再依赖 inner Docker `opencode`
-- worker 内直接调用本地 `opencode`
-
-### 6. 命令白名单
+### 5. 命令白名单
 
 - `grep/rg` 永远允许，不会被 blocklist 环境变量误伤
 

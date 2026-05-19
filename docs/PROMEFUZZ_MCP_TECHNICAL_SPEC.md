@@ -16,7 +16,7 @@ PromeFuzz 采用“任务级 companion + 阶段内调用”模式：
 2. companion Pod 同时运行：
    - `promefuzz_companion.py`（周期产出分析工件）
    - `python -m promefuzz_mcp.server start --transport streamable-http`（HTTP MCP 服务）
-3. stage worker（`k8s_job_worker.py`）在执行前把 companion MCP URL 注入 OpenCode runtime config。
+3. worker 在执行前把 companion MCP URL 注入 OpenCode runtime config（当前为进程内初始化）。
 4. `analysis/plan/synthesize`（含 repair 分轨）通过同一 MCP 连接消费证据。
 5. 任务结束/失败/取消时，控制面统一回收 companion Pod + Service。
 
@@ -24,7 +24,7 @@ PromeFuzz 采用“任务级 companion + 阶段内调用”模式：
 
 ### 2.1 创建与复用
 
-- 函数：`_k8s_start_analysis_companion(job_id)`
+- 函数：`_start_analysis_companion(job_id)`（进程内初始化）
 - 行为：
   1. 先检查同名 Pod/Service。
   2. 若 Pod Running 且 Service 存在，则直接复用。
@@ -32,7 +32,7 @@ PromeFuzz 采用“任务级 companion + 阶段内调用”模式：
 
 ### 2.2 停止与回收
 
-- 函数：`_k8s_stop_analysis_companion(pod_name, service_name)`
+- 函数：`_stop_analysis_companion(job_id)`（进程内清理）
 - 调用时机：任务主执行 `finally` 路径（无论成功、失败、取消都会执行）。
 
 ### 2.3 fail-open 语义
@@ -91,9 +91,7 @@ K8s secret（默认名 `sherpa-openrouter-embedding`）仅两项：
 1. `OPENROUTER_EMBEDDING_API_KEY`
 2. `OPENROUTER_EMBEDDING_MODEL`
 
-可通过环境变量覆盖 secret 名：
-
-- `SHERPA_K8S_OPENROUTER_EMBEDDING_SECRET_NAME`
+可通过环境变量配置。
 
 ### 5.2 固定地址
 
@@ -115,7 +113,7 @@ K8s secret（默认名 `sherpa-openrouter-embedding`）仅两项：
 
 任务目录：
 
-`/shared/output/_k8s_jobs/<job_id>/promefuzz/`
+`/shared/output/_jobs/<job_id>/promefuzz/`
 
 产物：
 

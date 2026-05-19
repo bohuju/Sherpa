@@ -65,7 +65,6 @@
 - [`../README.md`](../README.md)
 - [`API_REFERENCE.md`](API_REFERENCE.md)
 - [`TECHNICAL_DEEP_DIVE.md`](TECHNICAL_DEEP_DIVE.md)
-- [`k8s/`](k8s/)
 
 ## 5. 发布保护
 

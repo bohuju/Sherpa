@@ -24,22 +24,13 @@
 
 ## 部署与运行
 
-- [`k8s/DEPLOY.md`](k8s/DEPLOY.md)
-- [`k8s/DEPLOYMENT_DETAILED.md`](k8s/DEPLOYMENT_DETAILED.md)
-- [`k8s/RUNBOOK.md`](k8s/RUNBOOK.md)
-- [`k8s/MAPPING.md`](k8s/MAPPING.md)
-- [`k8s/RELEASE_GATE.md`](k8s/RELEASE_GATE.md)
-- [`k8s/ORIGINAL_K8S_CLUSTER_DEPLOYMENT.md`](k8s/ORIGINAL_K8S_CLUSTER_DEPLOYMENT.md)
+项目通过 Docker Compose 本地部署，参见 `../docker-compose.yml`。各工作流阶段在进程内通过 `fuzz_logic()` 直接执行（`_execute_docker_stage`），不再依赖 Kubernetes。
 
 ## 历史材料
 
 以下文件保留为历史背景，不能作为当前主手册：
 
 - [`PROJECT_HANDOFF_STATUS.md`](PROJECT_HANDOFF_STATUS.md)
-- [`K8S_MIGRATION_CHECKLIST.md`](K8S_MIGRATION_CHECKLIST.md)
-- [`DOCKER_TO_K8S_HANDOFF.md`](DOCKER_TO_K8S_HANDOFF.md)
-- [`k8s/DEPLOY_ISSUES_NON_NETWORK.md`](k8s/DEPLOY_ISSUES_NON_NETWORK.md)
-- [`k8s/E2E_ZLIB_REPORT.md`](k8s/E2E_ZLIB_REPORT.md)
 
 ## 当前文档规则
 

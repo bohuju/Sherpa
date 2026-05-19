@@ -70,7 +70,7 @@ Constraints:
 - Do NOT run build/execute commands.
 - Read-only exploration commands are allowed.
 - This stage is analysis-only: do not modify repository business source files.
-- Use companion outputs (if present) from `/shared/output/_k8s_jobs/<job-id>/promefuzz/`.
+- Use companion outputs (if present) from `/shared/output/_jobs/<job-id>/promefuzz/`.
 - When MCP tools are available, use code-navigation MCP tools first (`list_definitions`, `read_definition`, `read_source`, `find_references`), then preprocessor MCP tools (`run_ast_preprocessor`, `extract_api_functions`, `build_library_callgraph`), then semantic MCP tools (`init_knowledge_base`, `retrieve_documents`, `comprehend_*`) for evidence-backed findings.
 - If MCP is unavailable, continue in degraded mode and record the reason in `fuzz/analysis_context.json`.
 - Keep summaries concise and evidence-based; include concrete file/symbol references when possible.

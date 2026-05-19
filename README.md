@@ -110,8 +110,8 @@ flowchart TD
 
 阶段作业记录：
 
-- `/shared/output/_k8s_jobs/<job_id>/stage-*.json`
-- `/shared/output/_k8s_jobs/<job_id>/stage-*.error.txt`
+- `/shared/output/_jobs/<job_id>/stage-*.json`
+- `/shared/output/_jobs/<job_id>/stage-*.error.txt`
 
 ## API 概览
 
@@ -137,20 +137,12 @@ Sherpa 当前采用的运行形态是：
 - worker 默认按非 root 运行假设配置
 - 共享输出目录通过集群可见存储提供
 
-部署与排障资料：
-
-- [`docs/k8s/DEPLOY.md`](docs/k8s/DEPLOY.md)
-- [`docs/k8s/DEPLOYMENT_DETAILED.md`](docs/k8s/DEPLOYMENT_DETAILED.md)
-- [`docs/k8s/RUNBOOK.md`](docs/k8s/RUNBOOK.md)
-- [`docs/k8s/MAPPING.md`](docs/k8s/MAPPING.md)
-
 ## 推荐阅读顺序
 
 1. [`docs/README.md`](docs/README.md)
 2. [`docs/CODEBASE_TECHNICAL_ANALYSIS.md`](docs/CODEBASE_TECHNICAL_ANALYSIS.md)
 3. [`docs/TECHNICAL_DEEP_DIVE.md`](docs/TECHNICAL_DEEP_DIVE.md)
 4. [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md)
-5. [`docs/k8s/DEPLOY.md`](docs/k8s/DEPLOY.md)
 
 ## 开发流程
 

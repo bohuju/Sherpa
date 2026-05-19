@@ -133,8 +133,6 @@
 
 - `llm_token_usage`
 - `llm_token_status`
-- `k8s_pod_capacity`
-- `k8s_pod_status`
 - `fastapi_gateway`
 - `fastapi_status`
 - `agent_health_matrix`

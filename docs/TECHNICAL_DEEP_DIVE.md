@@ -158,7 +158,7 @@ flowchart LR
 顺序建议：
 
 1. `/app/job-logs/jobs/<job_id>.log`
-2. `/shared/output/_k8s_jobs/<job_id>/stage-*.json`
+2. `/shared/output/_jobs/<job_id>/stage-*.json`
 3. `/shared/output/<repo>-<id>/run_summary.json`
 4. 如果有 crash，再看 `crash_info.md` / `crash_analysis.md` / `crash_triage.json`
 

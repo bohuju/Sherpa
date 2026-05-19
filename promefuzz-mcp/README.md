@@ -65,9 +65,9 @@ python -m promefuzz_mcp.server start \
 
 1. 每个任务启动时创建独立 PromeFuzz companion Pod + Service（任务级生命周期）。
 2. companion 周期性产出：
-   - `/shared/output/_k8s_jobs/<job_id>/promefuzz/status.json`
-   - `/shared/output/_k8s_jobs/<job_id>/promefuzz/preprocess.json`
-   - `/shared/output/_k8s_jobs/<job_id>/promefuzz/coverage_hints.json`
+   - `/shared/output/_jobs/<job_id>/promefuzz/status.json`
+   - `/shared/output/_jobs/<job_id>/promefuzz/preprocess.json`
+   - `/shared/output/_jobs/<job_id>/promefuzz/coverage_hints.json`
 3. worker 会把任务级 MCP URL 注入 OpenCode runtime config（`mcp`）。
 4. `analysis` 阶段会读取 companion 工件并合并到 `fuzz/analysis_context.json`。
 5. `plan/synthesize`（含 repair 分轨）已加 MCP 证据优先约束；MCP 不可用时 degraded 继续。
@@ -115,7 +115,7 @@ python -m promefuzz_mcp.server start \
 sudo apt-get install -y clang llvm libclang-dev nlohmann-json3-dev
 ```
 
-在 Sherpa 的 k8s 默认运行镜像中，这些依赖应在镜像构建阶段预装；`init` 仅做依赖检查，不在运行期安装。
+在 Sherpa 的默认运行镜像中，这些依赖应在镜像构建阶段预装；`init` 仅做依赖检查，不在运行期安装。
 
 RAG embedding 运行时依赖（K8s secret）：
 
@@ -124,7 +124,7 @@ RAG embedding 运行时依赖（K8s secret）：
 
 默认安装不依赖本地 embedding 模型栈（不需要 `sentence-transformers/torch`，因此不会拉取 CUDA 相关依赖）。
 
-默认 secret 名：`sherpa-openrouter-embedding`（可通过 `SHERPA_K8S_OPENROUTER_EMBEDDING_SECRET_NAME` 覆盖）。
+默认 secret 名：`sherpa-openrouter-embedding`（通过环境变量配置）。
 
 ```bash
 cd promefuzz-mcp

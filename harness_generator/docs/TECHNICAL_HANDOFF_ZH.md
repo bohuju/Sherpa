@@ -34,7 +34,7 @@
 5. `replan` 没有 material change 会直接 stop
 6. crash 复现依赖 `repro_context.json`
 7. `crash-analysis` 用于区分误报 harness 和真实 bug
-8. k8s worker 原生执行 `opencode`
+8. worker 容器内原生执行 `opencode`
 
 ## 当前接手时优先看哪里
 

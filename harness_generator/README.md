@@ -6,7 +6,7 @@
 
 - `FastAPI + Postgres + Kubernetes stage jobs`
 - 非 OSS-Fuzz workflow
-- `OpenCode` 原生运行于 k8s worker
+- `OpenCode` 在容器内原生运行
 
 ## 目录结构
 
